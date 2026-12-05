@@ -30,12 +30,14 @@ pub(super) fn cmd_group(config_path: Option<&Path>, subcmd: GroupCommands) -> Re
             parent,
             description,
             icon,
+            offer_as_jump_host,
         } => cmd_group_create(
             config_path,
             &name,
             parent.as_deref(),
             description.as_deref(),
             icon.as_deref(),
+            offer_as_jump_host.as_deref(),
         ),
         GroupCommands::Delete { name } => cmd_group_delete(config_path, &name),
         GroupCommands::AddConnection { group, connection } => {
@@ -54,6 +56,7 @@ pub(super) fn cmd_group(config_path: Option<&Path>, subcmd: GroupCommands) -> Re
             ssh_auth_method,
             ssh_proxy_jump,
             ssh_agent_socket,
+            offer_as_jump_host,
             kdbx_path,
             add_expect_rule,
             clear_expect_rules,
@@ -73,6 +76,7 @@ pub(super) fn cmd_group(config_path: Option<&Path>, subcmd: GroupCommands) -> Re
                 ssh_auth_method: ssh_auth_method.as_deref(),
                 ssh_proxy_jump: ssh_proxy_jump.as_deref(),
                 ssh_agent_socket: ssh_agent_socket.as_deref(),
+                offer_as_jump_host: offer_as_jump_host.as_deref(),
                 kdbx_path: kdbx_path.as_deref(),
                 add_expect_rules: &add_expect_rule,
                 clear_expect_rules,
@@ -225,6 +229,8 @@ fn cmd_group_show(
                 "ssh_key_path": group.ssh_key_path.as_ref().map(|p| p.display().to_string()),
                 "ssh_proxy_jump": group.ssh_proxy_jump,
                 "ssh_agent_socket": group.ssh_agent_socket,
+                // null = inherit from the parent group.
+                "offer_as_jump_host": group.offer_as_jump_host,
                 "kdbx_path": group.kdbx_path_override.as_ref().map(|p| p.display().to_string()),
                 "expect_rules_count": group.expect_rules.len(),
                 "post_login_scripts_count": group.post_login_scripts.len(),
@@ -296,6 +302,9 @@ fn cmd_group_show(
             if let Some(ref agent_socket) = group.ssh_agent_socket {
                 println!("  SSH Agent Socket: {agent_socket}");
             }
+            if let Some(offer) = group.offer_as_jump_host {
+                println!("  Offer as Jump Host: {offer}");
+            }
             if let Some(ref kdbx) = group.kdbx_path_override {
                 println!("  KeePass Database: {}", kdbx.display());
             }
@@ -351,7 +360,12 @@ fn cmd_group_create(
     parent: Option<&str>,
     description: Option<&str>,
     icon: Option<&str>,
+    offer_as_jump_host: Option<&str>,
 ) -> Result<(), CliError> {
+    let offer_as_jump_host = offer_as_jump_host
+        .map(parse_jump_host_choice)
+        .transpose()?
+        .flatten();
     let config_manager = create_config_manager(config_path)?;
 
     let mut groups = config_manager
@@ -386,6 +400,7 @@ fn cmd_group_create(
     if let Some(ic) = icon {
         group.icon = Some(ic.to_string());
     }
+    group.offer_as_jump_host = offer_as_jump_host;
 
     let id = group.id;
     groups.push(group);
@@ -453,6 +468,7 @@ fn cmd_group_add_connection(
         .load_connections()
         .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
 
+    let old_conns = connections.clone();
     let group = find_group(&groups, group_name)?;
     let group_id = group.id;
     let grp_name = group.name.clone();
@@ -479,6 +495,13 @@ fn cmd_group_add_connection(
         .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
 
     println!("Added connection '{conn_name}' to group '{grp_name}'");
+    super::credential_move::migrate_credentials_after_edit(
+        config_path,
+        &old_conns,
+        &groups,
+        &connections,
+        &groups,
+    );
 
     Ok(())
 }
@@ -498,6 +521,7 @@ fn cmd_group_remove_connection(
         .load_connections()
         .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
 
+    let old_conns = connections.clone();
     let group = find_group(&groups, group_name)?;
     let group_id = group.id;
     let grp_name = group.name.clone();
@@ -524,6 +548,13 @@ fn cmd_group_remove_connection(
         .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
 
     println!("Removed connection '{conn_name}' from group '{grp_name}'");
+    super::credential_move::migrate_credentials_after_edit(
+        config_path,
+        &old_conns,
+        &groups,
+        &connections,
+        &groups,
+    );
 
     Ok(())
 }
@@ -543,6 +574,8 @@ struct GroupEditFields<'a> {
     ssh_auth_method: Option<&'a str>,
     ssh_proxy_jump: Option<&'a str>,
     ssh_agent_socket: Option<&'a str>,
+    /// `true`, `false` or `inherit` (issue #465).
+    offer_as_jump_host: Option<&'a str>,
     /// KeePass database override (issue #411); empty clears it.
     kdbx_path: Option<&'a str>,
     add_expect_rules: &'a [String],
@@ -566,6 +599,7 @@ impl GroupEditFields<'_> {
             && self.ssh_auth_method.is_none()
             && self.ssh_proxy_jump.is_none()
             && self.ssh_agent_socket.is_none()
+            && self.offer_as_jump_host.is_none()
             && self.kdbx_path.is_none()
             && self.add_expect_rules.is_empty()
             && !self.clear_expect_rules
@@ -590,7 +624,7 @@ fn cmd_group_edit(
         return Err(CliError::Group(
             "No fields to update. Use --new-name, --parent, --description, --icon, \
              --ssh-key-path, --ssh-auth-method, --ssh-proxy-jump, --ssh-agent-socket, \
-             --kdbx-path, --add-expect-rule, --clear-expect-rules, --add-post-login-script, \
+             --offer-as-jump-host, --kdbx-path, --add-expect-rule, --clear-expect-rules, --add-post-login-script, \
              --clear-post-login-scripts, --username-prompt or --password-prompt"
                 .to_string(),
         ));
@@ -605,6 +639,7 @@ fn cmd_group_edit(
         ssh_auth_method,
         ssh_proxy_jump,
         ssh_agent_socket,
+        offer_as_jump_host,
         kdbx_path,
         add_expect_rules,
         clear_expect_rules,
@@ -615,12 +650,14 @@ fn cmd_group_edit(
     } = fields;
 
     let auth_method = ssh_auth_method.map(parse_ssh_auth_method).transpose()?;
+    let jump_host_choice = offer_as_jump_host.map(parse_jump_host_choice).transpose()?;
 
     let config_manager = create_config_manager(config_path)?;
 
     let mut groups = config_manager
         .load_groups()
         .map_err(|e| CliError::Group(format!("Failed to load groups: {e}")))?;
+    let old_groups = groups.clone();
 
     let group = groups
         .iter_mut()
@@ -681,6 +718,13 @@ fn cmd_group_edit(
             group.ssh_agent_socket = Some(socket.to_string());
             updated.push(format!("ssh_agent_socket = {socket}"));
         }
+    }
+    if let Some(choice) = jump_host_choice {
+        group.offer_as_jump_host = choice;
+        updated.push(choice.map_or_else(
+            || "offer_as_jump_host = inherit".to_string(),
+            |offer| format!("offer_as_jump_host = {offer}"),
+        ));
     }
     if let Some(value) = kdbx_path {
         group.kdbx_path_override = crate::util::kdbx_path_arg(value)?;
@@ -771,6 +815,21 @@ fn cmd_group_edit(
     let display_name = new_name.unwrap_or(&group_name);
     println!("Updated group '{display_name}': {}", updated.join(", "));
 
+    // A new name or parent changes the group path in the vault key of every
+    // connection beneath it.
+    if new_name.is_some() || parent.is_some() {
+        let connections = config_manager
+            .load_connections()
+            .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+        super::credential_move::migrate_credentials_after_edit(
+            config_path,
+            &connections,
+            &old_groups,
+            &connections,
+            &groups,
+        );
+    }
+
     Ok(())
 }
 
@@ -786,6 +845,18 @@ fn parse_ssh_auth_method(value: &str) -> Result<SshAuthMethod, CliError> {
         _ => Err(CliError::Group(format!(
             "Invalid SSH auth method: '{value}'. \
              Valid values: password, publickey, agent, keyboard-interactive, security-key"
+        ))),
+    }
+}
+
+/// Parses `--offer-as-jump-host` for a group: `inherit` is `None`.
+fn parse_jump_host_choice(value: &str) -> Result<Option<bool>, CliError> {
+    match value.to_lowercase().as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        "inherit" => Ok(None),
+        _ => Err(CliError::Group(format!(
+            "Invalid --offer-as-jump-host value: '{value}'. Valid values: true, false, inherit"
         ))),
     }
 }

@@ -234,6 +234,8 @@ pub(super) struct UpdateParams<'a> {
     pub serial_parity: Option<&'a str>,
     pub serial_flow_control: Option<&'a str>,
     pub serial_custom_arg: &'a [String],
+    /// `--backspace-sends`, `--delete-sends`, `--offer-as-jump-host`
+    pub terminal: crate::commands::add::TerminalOptions<'a>,
     // RDP
     pub rdp_display_mode: Option<&'a str>,
     pub rdp_resolution: Option<&'a str>,
@@ -290,6 +292,11 @@ pub(super) fn cmd_update(
     let mut connections = config_manager
         .load_connections()
         .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+
+    let old_conns = connections.clone();
+    let old_groups = config_manager
+        .load_groups()
+        .map_err(|e| CliError::Config(format!("Failed to load groups: {e}")))?;
 
     let index = {
         let conn = find_connection(&connections, params.name)?;
@@ -788,6 +795,7 @@ pub(super) fn cmd_update(
         }
     }
 
+    crate::commands::add::apply_terminal_options(connection, params.terminal);
     // Apply RDP-specific settings
     crate::commands::add::apply_rdp_display_options(
         connection,
@@ -1045,6 +1053,17 @@ pub(super) fn cmd_update(
     println!(
         "Updated connection '{name}' (ID: {id}){}",
         group_feedback.as_deref().unwrap_or("")
+    );
+
+    let new_groups = group_outcome
+        .and_then(|o| o.groups)
+        .unwrap_or_else(|| old_groups.clone());
+    super::credential_move::migrate_credentials_after_edit(
+        config_path,
+        &old_conns,
+        &old_groups,
+        &connections,
+        &new_groups,
     );
 
     Ok(())

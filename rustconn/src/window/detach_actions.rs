@@ -454,7 +454,21 @@ fn move_session_to_group_window(
         &targets.notebook.connection_icon_for(info.connection_id),
         &content,
     );
+    rederive_group_eye(&targets.notebook, &group, session_id);
     group.present();
+}
+
+/// Re-applies the View Only eye to a tab that just moved into a group window.
+///
+/// A moved tab is titled from its name, which drops the eye its previous tab
+/// carried; the notebook's state set is the source of truth its own tabs
+/// re-derive from, so this window's tab reads the same.
+fn rederive_group_eye(
+    notebook: &TerminalNotebook,
+    group: &Rc<SessionGroupWindow>,
+    session_id: Uuid,
+) {
+    group.set_session_view_only(session_id, notebook.is_view_only_session(session_id));
 }
 
 /// How long a window opened for a dropped tab may stay empty before it closes.
@@ -617,6 +631,7 @@ fn move_main_tab_to_group_window(
         &targets.notebook.connection_icon_for(info.connection_id),
         &content,
     );
+    rederive_group_eye(&targets.notebook, &group, session_id);
     group.place_session(session_id, position);
     group.present();
     tracing::info!(session = %session_id, whole_split, "tab dragged into another window");
@@ -669,6 +684,7 @@ fn move_between_group_windows(
         &targets.notebook.connection_icon_for(info.connection_id),
         &content,
     );
+    rederive_group_eye(&targets.notebook, &group, session_id);
     group.place_session(session_id, position);
     group.present();
     tracing::info!(session = %session_id, "tab dragged between two windows");
@@ -820,6 +836,7 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
             }
         }),
     );
+    install_group_window_tab_menu(group, handles);
     // The theme picker acts on this window's selected tab, and by name only on
     // a tab this window hosts.
     let group_active = Rc::downgrade(group);
@@ -836,6 +853,76 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
     );
 }
 
+/// Gives a group window the right-click menu of its tabs (issue #460).
+///
+/// The menu is the short form of the main window's (`TerminalNotebook::
+/// install_hosted_tab_menu`). Its `tab.*` actions are installed there; the
+/// `win.*` ones it names are registered here, each scoped to the sessions this
+/// window shows, so a stray target cannot act on a terminal in another window.
+fn install_group_window_tab_menu(group: &Rc<SessionGroupWindow>, handles: &DetachHandles) {
+    if let Some(notebook) = handles.notebook.upgrade() {
+        let for_page = Rc::downgrade(group);
+        let for_title = Rc::downgrade(group);
+        let notebook_for_title = handles.notebook.clone();
+        notebook.install_hosted_tab_menu(
+            group.tab_view(),
+            group.tab_bar(),
+            crate::terminal::HostedTabs {
+                session_of_page: Rc::new(move |page| for_page.upgrade()?.session_for_page(page)),
+                retitle: Rc::new(move |session, label| {
+                    if let Some(group) = for_title.upgrade() {
+                        group.set_session_title(session, label);
+                        // A bare relabel would drop the eye the notebook's own
+                        // tabs keep through a rename, so re-derive it from the
+                        // same state set the notebook reads.
+                        if let Some(notebook) = notebook_for_title.upgrade() {
+                            group.set_session_view_only(
+                                session,
+                                notebook.is_view_only_session(session),
+                            );
+                        }
+                    }
+                }),
+            },
+        );
+    }
+    let hosts = {
+        let group = Rc::downgrade(group);
+        move |session: Uuid| {
+            group
+                .upgrade()
+                .is_some_and(|group| group.sessions().contains(&session))
+        }
+    };
+    super::script_actions::setup_hosted_script_actions(
+        group.window(),
+        handles.notebook.clone(),
+        handles.bridges.clone(),
+        hosts.clone(),
+    );
+    super::network_tools::setup_hosted_share_actions(
+        group.window(),
+        handles.notebook.clone(),
+        hosts,
+    );
+    // **Duplicate Tab** opens another session of the tab's saved connection. The
+    // session start lives on the main window, so the request goes there, and
+    // that window is raised: the new tab appears in it, and it may be behind
+    // this one or hidden in the tray.
+    let duplicate = gio::SimpleAction::new("open-new-session-by-id", Some(glib::VariantTy::STRING));
+    let main_window = handles.main_window.clone();
+    duplicate.connect_activate(move |_, target| {
+        if let Some(main_window) = main_window.upgrade() {
+            main_window.present();
+            if let Err(error) =
+                WidgetExt::activate_action(&main_window, "win.open-new-session-by-id", target)
+            {
+                tracing::warn!(%error, "Duplicate Tab could not reach the main window");
+            }
+        }
+    });
+    group.window().add_action(&duplicate);
+}
 /// The theme picker's view of the notebook, the split layouts and the state.
 fn picker_source(handles: &DetachHandles) -> super::theme_actions::PickerSource {
     super::theme_actions::PickerSource {

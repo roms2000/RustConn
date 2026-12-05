@@ -199,6 +199,7 @@ fn arb_rdp_config() -> impl Strategy<Value = RdpConfig> {
                 scale_override: Default::default(),
                 disable_nla: false,
                 admin_session: false,
+                view_only: false,
                 security_layer: Default::default(),
                 tls_security_level: None,
                 ignore_certificate: false,
@@ -601,6 +602,8 @@ fn arb_full_settings() -> impl Strategy<Value = AppSettings> {
                         startup_action: rustconn_core::config::StartupAction::default(),
                         show_welcome_on_startup: true,
                         reveal_session_toolbar_on_hover: true,
+                        session_toolbar_handle_position:
+                            rustconn_core::config::SessionToolbarHandlePosition::TopCentre,
                         color_tabs_by_protocol: false,
                         show_protocol_filters: false,
                         show_smart_folders: false,

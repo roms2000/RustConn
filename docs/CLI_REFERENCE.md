@@ -1,6 +1,6 @@
 # RustConn CLI Reference
 
-**Version 0.26.5** | Command-line interface for RustConn connection management
+**Version 0.26.9** | Command-line interface for RustConn connection management
 
 The `rustconn-cli` binary provides headless connection management from the terminal. It shares the same configuration files as the GUI (`~/.config/rustconn/`), so changes made in either tool are immediately visible to the other. The default build is the minimal headless path; desktop/client-launch and secret-management commands are enabled with optional features.
 
@@ -221,6 +221,9 @@ Options:
 | `--serial-parity` | — | Serial parity: `none` (default), `odd`, `even` |
 | `--serial-flow-control` | — | Serial flow control: `none` (default), `hardware`, `software` |
 | `--serial-custom-arg` | — | Custom serial client argument (repeatable) |
+| `--backspace-sends` | — | What Backspace sends on an SSH, Telnet, MOSH or Serial terminal: `automatic` (default), `backspace` (`^H`), `delete` (`^?`) |
+| `--delete-sends` | — | What Delete sends on the same terminals: `automatic` (default, `\e[3~`), `backspace` (`^H`), `delete` (`^?`) |
+| `--offer-as-jump-host` | — | `true` (default) or `false`: whether the GUI's Jump Host pickers list this SSH connection. `false` only shortens the lists; connections that already use it keep working |
 | `--rdp-display-mode` | — | How an external RDP window is sized: `fit` (default, fills the monitor), `fullscreen`, `custom` (needs `--rdp-resolution`), `multimon` (span all monitors). Also governs the window an embedded session falls back to |
 | `--rdp-resolution` | — | Fixed RDP resolution as `WIDTHxHEIGHT`, e.g. `2560x1440`. Implies `--rdp-display-mode custom` |
 | `--rdp-no-dynamic-resolution` | — | Disable dynamic desktop resizing on the external client (RDP only, `add`). For legacy servers (e.g. Windows 2008 R2) that do not support MS-RDPEDISP |
@@ -272,7 +275,7 @@ rustconn-cli add -n "VM" -H 10.0.0.1 -P spice
 # Telnet
 rustconn-cli add -n "Switch" -H 10.0.0.1 -P telnet
 
-# WinRM (needs the evil-winrm client)
+# WinRM (needs the evil-winrm client, see USER_GUIDE.md#winrm-windows-powershell)
 rustconn-cli add -n "Windows" -H 10.0.0.5 -P winrm -u alice --domain CORP
 
 # Serial
@@ -550,6 +553,8 @@ rustconn-cli update "My Server" --new-name "Renamed Server"
 rustconn-cli update "My Server" --auth-method security-key --key ~/.ssh/id_ed25519_sk
 rustconn-cli update "My Server" --icon "⭐"
 rustconn-cli update "My Server" --jump-host "Bastion"
+rustconn-cli update "db-1" --offer-as-jump-host false
+rustconn-cli update "Router" --backspace-sends backspace
 rustconn-cli update "My Server" --keep-alive-interval 60 --keep-alive-count 3
 rustconn-cli update "My Server" --ssh-verbose
 rustconn-cli update "My Server" --mptcp
@@ -690,7 +695,7 @@ rustconn-cli run-script ./check.sh --on private-vm --yes --accept-new-host-keys 
 | `--same-password` | — | Ask once and use that password for every connection set to ask at connect. An answer belongs to the connection, so a host that is also another host's jump host uses it there too; a jump host that is not itself a target is asked on its own |
 | `--accept-new-host-keys` | — | Record a host key seen for the first time instead of refusing it (`StrictHostKeyChecking=accept-new`), on the target and on every jump host RustConn routes through its own `ProxyCommand` or WinRM tunnel. A changed key is still refused. Off by default |
 
-Output is prefixed with `[connection name]`. The exit status is non-zero unless the script succeeded on every host. A `.ps1` file runs in PowerShell on WinRM connections (needs the `pywinrm` Python library); any other file runs with bash on SSH connections. Saved passwords are read from the configured secret backend (the system keyring needs a build with `secret-management`), for the hosts and their jump hosts. A host whose key is not in `known_hosts` is refused (`StrictHostKeyChecking=yes`) unless `--accept-new-host-keys` is given; the refusal prints a hint naming that option. So is every jump host of an SSH host: RustConn reaches it through its own `ProxyCommand`, which refuses an unknown key too. A WinRM host is reached through an `ssh -L` tunnel to its nearest jump host, which gets `StrictHostKeyChecking=yes` as well. The jump hosts past that one go through `-J` and follow your ssh configuration, unless the tunnel sends the nearest jump host's password: then they go through RustConn's own `ProxyCommand`, which keeps that password from them and refuses an unknown key. A jump host with no key of its own still offers `~/.ssh/id_*` and the agent's keys there, unless a password is sent along the route. In the CLI, three cases go through `-J` instead and follow your ssh configuration: a chain of several jump hosts whose first one has an SSH key of its own (set on it or its group) and that sends no password and uses no PKCS#11 provider, because `-J` is the only way to carry that key past the first jump host; a jump host address RustConn cannot pass to a shell safely, that is anything but letters, digits and `.-_:@[]`, such as a comma-separated chain in a ProxyJump or SSH Proxy Jump field (the CLI then sends no password along that route); and the jump hosts past the first of a WinRM tunnel that sends no password. The GUI can put such an address into a `ProxyCommand` of its own instead; [Run Local Script](USER_GUIDE.md#run-local-script) in the user guide says when. Connections set to ask at connect are each asked once, unless `--same-password` asks a single time for all of them; an empty answer sends no password, so that host uses its keys. With no terminal they use their keys. Global variables in a host or user name (`${name}`) are filled in; one set to ask at connect (`@ask:`) leaves that host out with a warning, since run-script cannot ask for it, and that host counts as not succeeded. A secret variable is not read from the secret backend, so one whose value is not in the configuration file counts as undefined. `--quiet` leaves out the progress lines (connections left out, hosts that succeeded, the closing count) and keeps the script's own output, hosts that did not succeed, warnings and prompts.
+Output is prefixed with `[connection name]`. The exit status is non-zero unless the script succeeded on every host. A `.ps1` file runs in PowerShell on WinRM connections (needs the `pywinrm` Python library); any other file runs with bash on SSH connections. A `.rsc` session script is refused: it waits for prompts and asks questions, which needs the GUI's per-host sessions; run it from **Run Local Script** instead. Saved passwords are read from the configured secret backend (the system keyring needs a build with `secret-management`), for the hosts and their jump hosts. A host whose key is not in `known_hosts` is refused (`StrictHostKeyChecking=yes`) unless `--accept-new-host-keys` is given; the refusal prints a hint naming that option. So is every jump host of an SSH host: RustConn reaches it through its own `ProxyCommand`, which refuses an unknown key too. A WinRM host is reached through an `ssh -L` tunnel to its nearest jump host, which gets `StrictHostKeyChecking=yes` as well. The jump hosts past that one go through `-J` and follow your ssh configuration, unless the tunnel sends the nearest jump host's password: then they go through RustConn's own `ProxyCommand`, which keeps that password from them and refuses an unknown key. A jump host with no key of its own still offers `~/.ssh/id_*` and the agent's keys there, unless a password is sent along the route. In the CLI, three cases go through `-J` instead and follow your ssh configuration: a chain of several jump hosts whose first one has an SSH key of its own (set on it or its group) and that sends no password and uses no PKCS#11 provider, because `-J` is the only way to carry that key past the first jump host; a jump host address RustConn cannot pass to a shell safely, that is anything but letters, digits and `.-_:@[]`, such as a comma-separated chain in a ProxyJump or SSH Proxy Jump field (the CLI then sends no password along that route); and the jump hosts past the first of a WinRM tunnel that sends no password. The GUI can put such an address into a `ProxyCommand` of its own instead; [Run Local Script](USER_GUIDE.md#run-local-script) in the user guide says when. Connections set to ask at connect are each asked once, unless `--same-password` asks a single time for all of them; an empty answer sends no password, so that host uses its keys. With no terminal they use their keys. Global variables in a host or user name (`${name}`) are filled in; one set to ask at connect (`@ask:`) leaves that host out with a warning, since run-script cannot ask for it, and that host counts as not succeeded. A secret variable is not read from the secret backend, so one whose value is not in the configuration file counts as undefined. `--quiet` leaves out the progress lines (connections left out, hosts that succeeded, the closing count) and keeps the script's own output, hosts that did not succeed, warnings and prompts.
 
 ### test — Test connectivity
 
@@ -720,7 +725,7 @@ What `test` probes depends on the connection:
 
 The jump host probe never sends a password. It runs `ssh` with `BatchMode=yes` and `StrictHostKeyChecking=yes`, as `run-script` treats jump hosts: it logs in with an SSH key or the agent, and refuses a host key that is not in `known_hosts`. A jump host past the nearest one goes through the same `ProxyCommand` or `-J` route `run-script` builds. A failure names the part that failed, `Jump host … unreachable` or `Target … unreachable from jump host …`, with `jump_host_status` and `target_status` in the details. `--timeout` bounds the probe itself, the jump host login included. Choosing a reachable gateway among fallback jump hosts happens before it and can take up to about twice `--timeout` for each fallback that does not answer.
 
-A test that cannot run is **skipped**, which is neither a pass nor a failure. That happens for a serial device, a Zero Trust provider other than AWS Session Manager, a Kubernetes connection with no pod, a Web connection that browses through an SSH tunnel or a SOCKS proxy, an SSH connection routed by its own ProxyCommand or ProxyJump option, a jump host route that is not a plain `[user@]host[:port]` list, a jump host that wants a password, a passphrase, a PIN or a host key confirmation, and a missing `ssh`, `kubectl` or `aws`. The reason is printed: `SKIPPED: …` in the table, the `skipped` detail in JSON, the `skip_reason` column in CSV.
+A test that cannot run is **skipped**, which is neither a pass nor a failure. That happens for a serial device, a Zero Trust provider other than AWS Session Manager, a Kubernetes connection with no pod, a Web connection that browses through an SSH tunnel or a SOCKS proxy, an SSH connection routed by its own ProxyCommand or ProxyJump option, a jump host route that is not a plain `[user@]host[:port]` list, a jump host that wants a password, a passphrase, a PIN or a host key confirmation, and a missing `ssh`, `kubectl` or `aws`. The reason is printed: `SKIPPED: …` in the table, the `skipped` detail in JSON, the `skip_reason` column in CSV. When a jump host stops the test, `skip_kind` (a `details` key in JSON, the last CSV column) says which: `jump_host_needs_password` (the jump host also accepts a password or keyboard-interactive login, which a non-interactive test cannot give), `jump_host_auth_failed` (it rejected the key and offers nothing else), `jump_host_needs_passphrase` or `jump_host_key_unconfirmed`.
 
 Output shows colored pass/fail indicators with latency measurements. When testing all connections, a summary with pass rate is printed at the end; the pass rate counts only the tests that ran. Exit code is `2` if any test fails. A skipped test does not change it, so a run where nothing failed exits `0`.
 
@@ -742,7 +747,7 @@ Each result has a `status` field: `ok`, `failed` or `skipped`. `success` stays f
 }
 ```
 
-CSV columns: `connection,success,latency_ms,error,status,skip_reason`.
+CSV columns: `connection,success,latency_ms,error,status,skip_reason,skip_kind`.
 
 When piped (non-TTY stdout), output defaults to JSON automatically.
 
@@ -961,8 +966,8 @@ With no terminal on stdin and no `--force`, `snippet run --execute` exits with a
 |------------|-------------|
 | `group list` | List all groups (`--format`) |
 | `group show <name>` | Show group details, child groups, and connections (`--format`) |
-| `group create` | Create a group (`--name`, `--parent`, `--description`, `--icon`) |
-| `group edit <name>` | Edit group properties (`--new-name`, `--parent`, `--description`, `--icon`, `--ssh-key-path`, `--ssh-auth-method`, `--ssh-proxy-jump`, `--ssh-agent-socket`, `--kdbx-path`, `--add-expect-rule`, `--clear-expect-rules`, `--add-post-login-script`, `--clear-post-login-scripts`, `--username-prompt`, `--password-prompt`). Passing an empty value to `--ssh-proxy-jump` or `--ssh-agent-socket` clears the setting. |
+| `group create` | Create a group (`--name`, `--parent`, `--description`, `--icon`, `--offer-as-jump-host`) |
+| `group edit <name>` | Edit group properties (`--new-name`, `--parent`, `--description`, `--icon`, `--ssh-key-path`, `--ssh-auth-method`, `--ssh-proxy-jump`, `--ssh-agent-socket`, `--offer-as-jump-host`, `--kdbx-path`, `--add-expect-rule`, `--clear-expect-rules`, `--add-post-login-script`, `--clear-post-login-scripts`, `--username-prompt`, `--password-prompt`). Passing an empty value to `--ssh-proxy-jump` or `--ssh-agent-socket` clears the setting. |
 | `group delete <name>` | Delete a group |
 | `group add-connection` | Add connection to group (`-g group -c connection`) |
 | `group remove-connection` | Remove connection from group (`-g group -c connection`) |
@@ -981,6 +986,10 @@ rustconn-cli group edit "Production" --clear-expect-rules --clear-post-login-scr
 # Automatic-login prompt wording for a folder of identical devices (issue #254).
 # Inherited by every connection in the group; pass "" to clear a field.
 rustconn-cli group edit "Huawei OLT" --username-prompt ">>User name:" --password-prompt ">>User password:"
+# Jump Host pickers (issue #465): true, false or inherit. The nearest group that
+# sets it decides; a connection's own --offer-as-jump-host false still hides it.
+rustconn-cli group edit "Production" --offer-as-jump-host false
+rustconn-cli group edit "Bastions" --offer-as-jump-host true
 rustconn-cli group add-connection -g "Production" -c "Web-01"
 rustconn-cli group remove-connection -g "Production" -c "Web-01"
 rustconn-cli group delete "Old Group"
@@ -1370,6 +1379,8 @@ Moves a connection to the specified group. Creates the group if it doesn't exist
 rustconn-cli move "Old Server" --group "Archive"     # Move to existing group
 rustconn-cli move "New VM" --group "Cloud"           # Creates "Cloud" if missing
 ```
+
+A connection whose password is stored in the vault keeps it. The vault key holds the connection's name everywhere, and its group path on the system keyring, the macOS Keychain and KeePass, so `move`, `update --new-name` or `--group`, `group add-connection`, `group remove-connection` and `group edit --new-name` or `--parent` move the stored entry to the new key, as the GUI does. A key that another connection still uses is copied, not moved. If the move fails, the command still succeeds, prints a warning and leaves the password under its old key. When the change makes a connection (or a group's own password) use another `.kdbx`, the KeePass entry is copied to the new database and deleted from the old one only after the copy succeeded. A password already at the new path is kept: when it equals the old one the old entry is deleted, and when it differs both stay and a warning says two different passwords exist. The same holds for the other backends. If the new database cannot be opened with the global password, key file and YubiKey slot, or is read-only, the entry stays in the old database and a warning says so. The GUI still leaves the entry in the old file. `group edit --new-name` or `--parent` also renames the group's own KeePass password (`RustConn/Groups/...`), and those of its descendant groups, in the database the group uses; other backends key a group's password by UUID, so nothing moves there. Builds without `secret-management` only print a warning.
 
 ### monitor — Manage per-connection monitoring
 

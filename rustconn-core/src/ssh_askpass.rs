@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 pub const TARGET_PASSWORD_ENV: &str = "_RC_TGT_PW_FILE";
 
 /// File-name prefix of the secret files written by [`create_secret_file`].
-const SECRET_FILE_PREFIX: &str = "rustconn-askpass-secret-";
+const SECRET_FILE_PREFIX: &str = crate::stale_secrets::ASKPASS_SECRET_PREFIX;
 
 /// Which credential an askpass helper releases.
 ///
@@ -101,7 +101,9 @@ pub enum AskpassError {
 /// positive match**. It lowercases the prompt, rejects the prompts that must never receive
 /// the account password — host-key confirmation, private-key passphrases, OTP/verification
 /// challenges, and password-*change* prompts (`old`/`current`/`new`/`retype`/`confirm`/
-/// `verify`/`repeat`, incl. uk/ru) — and only then accepts any account-password prompt.
+/// `verify`/`repeat` in every accepted language, generated from
+/// `connection::ssh_prompt::PASSWORD_CHANGE_FRAGMENTS`, the list the Rust matcher
+/// uses) — and only then accepts any account-password prompt.
 ///
 /// Unlike the old `*"'s password:"*`-only glob, the positive branch accepts the
 /// server-/PAM-defined keyboard-interactive forms (`Password:`, ESXi's
@@ -132,21 +134,29 @@ pub enum AskpassError {
 #[must_use]
 pub fn script_contents(slot: AskpassSlot) -> String {
     let env_var_name = slot.env_var_name();
+    // One `*"fragment"*` alternative per entry, four to a line. The fragments are
+    // lowercase and shell-safe (tested in `ssh_prompt`), and match the `tr`-folded
+    // `$lc` (see `PASSWORD_CHANGE_FRAGMENTS` on the Cyrillic tails).
+    let change_patterns = crate::connection::PASSWORD_CHANGE_FRAGMENTS
+        .chunks(4)
+        .map(|line| {
+            line.iter()
+                .map(|fragment| format!("*\"{fragment}\"*"))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect::<Vec<_>>()
+        .join("|\\\n  ");
     format!(
         "#!/bin/sh\n\
          prompt=\"${{1-}}\"\n\
          lc=$(printf '%s' \"$prompt\" | tr '[:upper:]' '[:lower:]')\n\
          case \"$lc\" in\n\
-         \x20\x20# Not the account password — stay silent (passphrase, host-key, OTP, change).\n\
-         \x20\x20*passphrase*|*\"verification code\"*|*\"(current)\"*|\\\n\
-         \x20\x20*\"old password\"*|*\"current password\"*|*\"new password\"*|\\\n\
-         \x20\x20*\"retype password\"*|*\"retype new password\"*|*\"confirm password\"*|\\\n\
-         \x20\x20*\"verify password\"*|*\"repeat password\"*)\n\
+         \x20\x20# Not the account password — stay silent (passphrase, host-key, OTP).\n\
+         \x20\x20*passphrase*|*\"verification code\"*)\n\
          \x20\x20\x20\x20exit 1 ;;\n\
-         esac\n\
-         case \"$prompt\" in\n\
-         \x20\x20# Localized password-change prompts (non-ASCII, matched raw, first-letter-agnostic).\n\
-         \x20\x20*\"тарий пароль\"*|*\"тарый пароль\"*|*\"овий пароль\"*|*\"овый пароль\"*)\n\
+         \x20\x20# A password-change prompt, in any language the matcher accepts.\n\
+         \x20\x20{change_patterns})\n\
          \x20\x20\x20\x20exit 1 ;;\n\
          esac\n\
          case \"$lc\" in\n\
@@ -360,14 +370,16 @@ fn open_new_owner_only(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// Creates `<dir>/<prefix><uuid>` with the password inside; see
+/// Creates `<dir>/<prefix><pid>-<uuid>` with the password inside; see
 /// [`create_secret_file`].
 fn create_secret_file_in(
     dir: &Path,
     prefix: &str,
     password: &SecretString,
 ) -> Result<PathBuf, AskpassError> {
-    let path = dir.join(format!("{prefix}{}", Uuid::new_v4()));
+    // The owner's process id is in the name so a later start can tell a
+    // file whose process died (a crash, a kill) from one still in use.
+    let path = dir.join(crate::stale_secrets::tagged_name(prefix));
     let mut file = open_new_owner_only(&path).map_err(AskpassError::CreateSecretFile)?;
     if let Err(error) = file.write_all(password.expose_secret().as_bytes()) {
         drop(file);
@@ -392,13 +404,16 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// SHA-256 of the helper script as shipped in 0.23.21 (`rustconn` crate,
-    /// `askpass_script_contents`), captured before the move.
-    const GOLDEN_TARGET: &str = "b054fa0a1da0ec5a59cbcc2a6a34d2a6962a8150e44d3416110d3277b704a248";
+    /// SHA-256 of the helper script, so any change to its bytes is deliberate.
+    /// First captured from 0.23.21 (the `rustconn` crate's former
+    /// `askpass_script_contents`, before the helper moved here);
+    /// re-captured in 0.26.6 when the password-change exclusion started being
+    /// generated from `PASSWORD_CHANGE_FRAGMENTS`.
+    const GOLDEN_TARGET: &str = "f08ac7fe3d0b897d4092d76de6b195c22401c865267f860c09ebe35a208b3a1c";
     const GOLDEN_JUMP_HOST_0: &str =
-        "9acb167be044ba83a99ab8a00a01cb3ad005014ea8a9185b1052c85123ac5b4b";
+        "155c95ba2d9f2387b21ceaafa5fd01dd7b60269e20e912bad146dd3edf6a5f95";
     const GOLDEN_JUMP_HOST_1: &str =
-        "7c3ffd6fb39d73f5d75c1851378c8da7851327b5a7ab5f41a1e540e6de3573a7";
+        "248ef1b6a03a501f9db2539e3cd72eae16e5e332cfe0ddc89f6f87a84b3564e4";
 
     fn sha256_hex(text: &str) -> String {
         hex::encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
@@ -719,6 +734,19 @@ mod tests {
             "Retype new password: ",
             "Confirm password: ",
             "Старий пароль: ",
+            "Поточний пароль: ",
+            "Новий пароль: ",
+            "Новы пароль: ",
+            "Nouveau mot de passe : ",
+            "Nueva contraseña: ",
+            "Nova senha: ",
+            "Nowe hasło: ",
+            "Nové heslo: ",
+            "Nieuw wachtwoord: ",
+            "Nytt lösenord: ",
+            "新的密码： ",
+            "新しいパスワード: ",
+            "신규 비밀번호: ",
             "[sudo] password for alice: ",
             "",
         ] {

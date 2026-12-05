@@ -2268,3 +2268,152 @@ fn an_icon_keeps_its_emoji_variation_selector() {
     );
     assert_eq!(show_json(dir, "k")["icon"], "\u{26A0}\u{FE0F}");
 }
+
+/// Issues #464 and #465: the erase keys of a Serial console and the Jump Host
+/// opt-out can be set from the CLI, changed by `update`, and read by `show`.
+#[test]
+fn add_and_update_set_erase_keys_and_the_jump_host_opt_out() {
+    use rustconn_core::config::ConfigManager;
+    use rustconn_core::models::{BackspaceSends, DeleteSends, ProtocolConfig};
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_dir = temp_dir.path();
+    let console = run_cli(
+        &[
+            "add",
+            "--name",
+            "switch",
+            "--protocol",
+            "serial",
+            "--host",
+            "localhost",
+            "--device",
+            "/dev/ttyUSB0",
+            "--backspace-sends",
+            "backspace",
+        ],
+        Some(config_dir),
+    );
+    assert!(console.status.success(), "{}", stderr_str(&console));
+    let gateway = run_cli(
+        &[
+            "add",
+            "--name",
+            "db-1",
+            "--protocol",
+            "ssh",
+            "--host",
+            "db-1.example.com",
+            "--offer-as-jump-host",
+            "false",
+        ],
+        Some(config_dir),
+    );
+    assert!(gateway.status.success(), "{}", stderr_str(&gateway));
+
+    let manager = ConfigManager::with_config_dir(config_dir.to_path_buf());
+    let connections = manager.load_connections().expect("load connections");
+    let switch = connections
+        .iter()
+        .find(|c| c.name == "switch")
+        .expect("switch");
+    let ProtocolConfig::Serial(serial) = &switch.protocol_config else {
+        panic!("switch is a Serial connection");
+    };
+    assert_eq!(serial.backspace_sends, BackspaceSends::Backspace);
+    assert_eq!(serial.delete_sends, DeleteSends::Automatic);
+    let db = connections.iter().find(|c| c.name == "db-1").expect("db-1");
+    assert!(!db.offer_as_jump_host);
+
+    let json = run_cli(&["show", "db-1", "--format", "json"], Some(config_dir));
+    assert!(json.status.success(), "{}", stderr_str(&json));
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout_str(&json)).expect("show prints JSON");
+    assert_eq!(value["offer_as_jump_host"], false);
+
+    let update = run_cli(
+        &["update", "switch", "--delete-sends", "delete"],
+        Some(config_dir),
+    );
+    assert!(update.status.success(), "{}", stderr_str(&update));
+    let reopen = run_cli(
+        &["update", "db-1", "--offer-as-jump-host", "true"],
+        Some(config_dir),
+    );
+    assert!(reopen.status.success(), "{}", stderr_str(&reopen));
+
+    let connections = manager.load_connections().expect("load connections");
+    let switch = connections
+        .iter()
+        .find(|c| c.name == "switch")
+        .expect("switch");
+    let ProtocolConfig::Serial(serial) = &switch.protocol_config else {
+        panic!("switch is a Serial connection");
+    };
+    // `update` changes the key it was given and keeps the other.
+    assert_eq!(serial.backspace_sends, BackspaceSends::Backspace);
+    assert_eq!(serial.delete_sends, DeleteSends::Delete);
+    let db = connections.iter().find(|c| c.name == "db-1").expect("db-1");
+    assert!(db.offer_as_jump_host);
+}
+/// Issue #465: a group's Jump Host choice is set by `group create` and
+/// `group edit`, read by `group show`, and `inherit` clears it.
+#[test]
+fn group_create_edit_and_show_carry_the_jump_host_choice() {
+    use rustconn_core::config::ConfigManager;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let load = |name: &str| {
+        ConfigManager::with_config_dir(dir.to_path_buf())
+            .load_groups()
+            .expect("load groups")
+            .into_iter()
+            .find(|g| g.name == name)
+            .expect("group exists")
+            .offer_as_jump_host
+    };
+    let show = |name: &str| {
+        let out = add_ok(&["group", "show", name, "--format", "json"], dir);
+        serde_json::from_str::<serde_json::Value>(&out).expect("group show prints JSON")
+            ["offer_as_jump_host"]
+            .clone()
+    };
+
+    add_ok(&["group", "create", "--name", "plain"], dir);
+    assert_eq!(load("plain"), None);
+    assert_eq!(show("plain"), serde_json::Value::Null);
+
+    add_ok(
+        &[
+            "group",
+            "create",
+            "--name",
+            "prod",
+            "--offer-as-jump-host",
+            "false",
+        ],
+        dir,
+    );
+    assert_eq!(load("prod"), Some(false));
+    assert_eq!(show("prod"), false);
+
+    add_ok(
+        &["group", "edit", "prod", "--offer-as-jump-host", "true"],
+        dir,
+    );
+    assert_eq!(load("prod"), Some(true));
+    assert_eq!(show("prod"), true);
+
+    add_ok(
+        &["group", "edit", "prod", "--offer-as-jump-host", "inherit"],
+        dir,
+    );
+    assert_eq!(load("prod"), None);
+    assert_eq!(show("prod"), serde_json::Value::Null);
+
+    let bad = run_cli(
+        &["group", "edit", "prod", "--offer-as-jump-host", "maybe"],
+        Some(dir),
+    );
+    assert!(!bad.status.success());
+}

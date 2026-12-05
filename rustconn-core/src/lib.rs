@@ -103,6 +103,7 @@ pub mod ssh_agent;
 pub mod ssh_askpass;
 pub mod ssh_key_setup;
 pub mod ssh_tunnel;
+pub mod stale_secrets;
 pub mod startup_gate;
 pub mod sync;
 pub mod template;
@@ -159,10 +160,9 @@ pub use config::{
     default_passthrough_exceptions, is_valid_accelerator,
 };
 pub use connection::{
-    ConnectionManager, LazyGroupLoader, LoginAction, LoginPrompt, LoginPromptMatcher,
-    LoginSequence, PortCheckError, PortCheckResult, ReloadOutcome, RetryConfig, RetryState,
-    SelectionState, check_port, check_port_async, looks_like_password_prompt,
-    looks_like_username_prompt,
+    ConnectionManager, LoginAction, LoginPrompt, LoginPromptMatcher, LoginSequence, PortCheckError,
+    PortCheckResult, ReloadOutcome, RetryConfig, RetryState, check_port, check_port_async,
+    looks_like_password_prompt, looks_like_username_prompt,
 };
 pub use display_geometry::{DesktopRequest, desktop_request_for_area};
 pub use embedded_client_error::EmbeddedClientError;
@@ -183,6 +183,7 @@ pub use highlight::{
     CompiledHighlightRules, HighlightMatch, Rgb, builtin_defaults, parse_hex_color,
 };
 pub use runtime_dir::secret_file_dir;
+pub use stale_secrets::{sweep_dead_owner_files, sweep_gui_owned_files};
 // Deprecated flatpak-spawn functions (host_command, host_exec, host_has_command,
 // host_spawn, host_which) are no longer re-exported since Flathub policy change in v0.7.7.
 pub use import::{
@@ -199,9 +200,9 @@ pub use models::{
     MoshConfig, MoshPredictMode, NetworkMode, PasswordSource, PortForward, PortForwardDirection,
     PropertyType, ProtocolConfig, ProtocolType, RdpAudioMode, RdpConfig, RdpGateway, RdpServerOs,
     Resolution, ScaleOverride, SerialBaudRate, SerialConfig, SerialDataBits, SerialFlowControl,
-    SerialParity, SerialStopBits, Snippet, SnippetTarget, SnippetVariable, SpiceConfig,
-    SpiceImageCompression, SshAuthMethod, SshConfig, SshKeySource, StandaloneTunnel, TelnetConfig,
-    TemplateError, TunnelStatus, VncConfig, WinRmConfig, WindowGeometry, WindowMode,
+    SerialParity, SerialStopBits, Snippet, SnippetSort, SnippetTarget, SnippetVariable,
+    SpiceConfig, SpiceImageCompression, SshAuthMethod, SshConfig, SshKeySource, StandaloneTunnel,
+    TelnetConfig, TemplateError, TunnelStatus, VncConfig, WinRmConfig, WindowGeometry, WindowMode,
     WorkspaceEntry, WorkspaceProfile, WorkspaceSplitLayout, collect_descendant_group_ids,
     group_templates_by_protocol,
 };
@@ -288,11 +289,10 @@ pub use search::{
 #[cfg(all(feature = "system-keyring", not(target_os = "macos")))]
 pub use secret::LibSecretBackend;
 pub use secret::{
-    AsyncCredentialResolver, AsyncCredentialResult, CACHE_TTL_SECONDS, CancellationToken,
-    CredentialResolver, CredentialStatus, CredentialVerificationManager, DialogPreFillData,
-    GroupCreationResult, KEEPASS_ROOT_GROUP, KdbxExporter, KeePassHierarchy, KeePassStatus,
-    PassBackend, PendingCredentialResolution, SecretBackend, SecretManager, VerifiedCredentials,
-    parse_keepassxc_version, resolve_with_callback, spawn_credential_resolution,
+    CACHE_TTL_SECONDS, CancellationToken, CredentialResolver, CredentialStatus,
+    CredentialVerificationManager, DialogPreFillData, GroupCreationResult, KEEPASS_ROOT_GROUP,
+    KdbxExporter, KeePassHierarchy, KeePassStatus, PassBackend, SecretBackend, SecretManager,
+    VerifiedCredentials, parse_keepassxc_version,
 };
 pub use session::{LogConfig, LogContext, LogError, LogResult, SessionLogger, SessionType};
 // Session placement (tab / split / detached window) decisions

@@ -534,6 +534,16 @@ pub enum Commands {
         /// Custom serial client argument (repeatable)
         #[arg(long, value_name = "ARG")]
         serial_custom_arg: Vec<String>,
+        // --- Terminal keyboard flags (SSH, Telnet, MOSH, Serial) ---
+        /// What Backspace sends: automatic (default), backspace (^H), delete (^?)
+        #[arg(long, value_name = "MODE", value_parser = ["automatic", "backspace", "delete"])]
+        backspace_sends: Option<String>,
+        /// What Delete sends: automatic (default, \e[3~), backspace (^H), delete (^?)
+        #[arg(long, value_name = "MODE", value_parser = ["automatic", "backspace", "delete"])]
+        delete_sends: Option<String>,
+        /// List this SSH connection in the GUI's Jump Host pickers [default: true]
+        #[arg(long, value_name = "BOOL")]
+        offer_as_jump_host: Option<bool>,
 
         // --- RDP-specific flags ---
         /// How an external RDP window is sized: fit (default), fullscreen,
@@ -1195,6 +1205,16 @@ pub enum Commands {
         /// Custom serial client argument (repeatable)
         #[arg(long, value_name = "ARG")]
         serial_custom_arg: Vec<String>,
+        // --- Terminal keyboard flags (SSH, Telnet, MOSH, Serial) ---
+        /// What Backspace sends: automatic (default), backspace (^H), delete (^?)
+        #[arg(long, value_name = "MODE", value_parser = ["automatic", "backspace", "delete"])]
+        backspace_sends: Option<String>,
+        /// What Delete sends: automatic (default, \e[3~), backspace (^H), delete (^?)
+        #[arg(long, value_name = "MODE", value_parser = ["automatic", "backspace", "delete"])]
+        delete_sends: Option<String>,
+        /// List this SSH connection in the GUI's Jump Host pickers [default: true]
+        #[arg(long, value_name = "BOOL")]
+        offer_as_jump_host: Option<bool>,
 
         // --- RDP-specific flags ---
         /// How an external RDP window is sized: fit (default), fullscreen,
@@ -1393,7 +1413,8 @@ pub enum Commands {
     #[command(subcommand, about = "Manage connection templates")]
     Template(TemplateCommands),
 
-    /// Run a local script: bash on SSH connections, PowerShell (.ps1) on WinRM ones
+    /// Run a local script: bash on SSH connections, PowerShell (.ps1) on WinRM ones.
+    /// A .rsc session script is refused; run it from Run Local Script in the GUI.
     #[command(about = "Run a local script on SSH or WinRM connections")]
     RunScript {
         /// Path to the local script: bash for SSH connections, a .ps1 file for WinRM ones
@@ -1921,6 +1942,11 @@ pub enum GroupCommands {
         /// "starred-symbolic")
         #[arg(long)]
         icon: Option<String>,
+
+        /// Whether the GUI's Jump Host pickers list this group's SSH
+        /// connections: true, false, or inherit from the parent [default: inherit]
+        #[arg(long, value_name = "CHOICE", value_parser = ["true", "false", "inherit"])]
+        offer_as_jump_host: Option<String>,
     },
 
     /// Delete a group
@@ -1992,6 +2018,13 @@ pub enum GroupCommands {
         /// SSH agent socket override for inheritance (local-only)
         #[arg(long)]
         ssh_agent_socket: Option<String>,
+
+        /// Whether the GUI's Jump Host pickers list this group's SSH
+        /// connections: true, false, or inherit from the parent group. The
+        /// nearest group that sets it decides; a connection's own
+        /// --offer-as-jump-host false still hides it
+        #[arg(long, value_name = "CHOICE", value_parser = ["true", "false", "inherit"])]
+        offer_as_jump_host: Option<String>,
 
         /// KeePass database (.kdbx) for the vault passwords of this group and
         /// the connections under it that set none of their own (local-only,

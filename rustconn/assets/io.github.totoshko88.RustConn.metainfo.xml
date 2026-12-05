@@ -116,6 +116,64 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.26.9" date="2026-12-01">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.9</url>
+      <description>
+        <p>Version 0.26.9 - multi-host session scripts, RDP View Only, settings restore:</p>
+        <ul>
+          <li>Run Local Script runs .rsc session scripts on many hosts, picks hosts and scripts in the window, keeps one output file per host and re-runs the hosts that did not succeed (contributed by @shafiev).</li>
+          <li>An RDP connection can be saved as View Only, and a reconnect keeps the mode (contributed by @asgitcode-tech).</li>
+          <li>The View Only eye reaches a tab in a separate window, and the VNC connecting screen shows one status (contributed by @asgitcode-tech).</li>
+          <li>Restoring a settings backup no longer loses the Secrets settings and global variables.</li>
+          <li>Settings &gt; Clients lists evil-winrm and is translated, and current kubectl is detected.</li>
+          <li>Ctrl+Alt+S opens Tools &gt; Scripts.</li>
+          <li>Passbolt error text no longer shows a short or re-encoded password.</li>
+          <li>Dependencies updated, and FreeRDP 3.34.1 in the Flatpak.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.26.8" date="2026-11-30">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.8</url>
+      <description>
+        <p>Version 0.26.8 - session toolbar position, right-click menu, password file cleanup:</p>
+        <ul>
+          <li>The compacted session toolbar handle can sit in any top or bottom corner or centre (contributed by @asgitcode-tech).</li>
+          <li>A terminal setting makes right-click always show the menu, even while the running program captures the mouse (contributed by @asgitcode-tech).</li>
+          <li>Password files left by a killed or crashed run are removed at the next start.</li>
+          <li>rustconn-cli moves stored passwords along when a connection or group is renamed or moved, including to another KeePass database.</li>
+          <li>The session toolbar's Paste button no longer pastes again on the next Enter (contributed by @asgitcode-tech).</li>
+          <li>Error toasts stay 10 seconds, saving large connection lists is much faster, and a save no longer reloads every connection file.</li>
+          <li>Text Save, Create and Export buttons in the group, smart-folder and export dialogs, and a narrower Edit Group dialog.</li>
+          <li>The remote file editor's size limit can be raised, rustconn-cli test names why a jump host stopped it, and a drop into a collapsed group shows where the item went.</li>
+          <li>Dependencies updated.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.26.7" date="2026-11-29">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.7</url>
+      <description>
+        <p>Version 0.26.7 - jump host choice per group:</p>
+        <ul>
+          <li>A group decides whether its connections are offered as jump hosts, and rustconn-cli group create and edit accept --offer-as-jump-host.</li>
+          <li>Group Sync keeps each connection's Offer as Jump Host switch and the group's choice.</li>
+          <li>Dependencies updated.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.26.6" date="2026-11-28">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.6</url>
+      <description>
+        <p>Version 0.26.6 - tab menus in detached windows, snippet sorting, jump host lists:</p>
+        <ul>
+          <li>Tabs in a tabbed window have a right-click menu with rename, activity monitor, save output, theme, script recording and sharing.</li>
+          <li>Serial connections can choose what the Backspace and Delete keys send.</li>
+          <li>The snippets list is sorted by name by default and can be sorted by date created or modified.</li>
+          <li>Jump Host lists show each connection's group, and a connection can opt out of them.</li>
+          <li>Automatic sudo and su passwords work on non-English systems, and drag-and-drop in the sidebar is easier to aim.</li>
+          <li>Dependencies updated.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.26.5" date="2026-11-27">
       <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.5</url>
       <description>

@@ -42,11 +42,12 @@ pub fn show_edit_group_dialog(
         .content_width(600)
         .content_height(730)
         .build();
-    group_dialog.set_size_request(600, 500);
+    // Same floor as the connection dialog: the preferred 600 x 730 still applies,
+    // but the dialog can shrink to a narrow window instead of clipping.
+    group_dialog.set_width_request(360);
 
     let header = adw::HeaderBar::new();
-    let save_btn = gtk4::Button::from_icon_name("media-floppy-symbolic");
-    save_btn.set_tooltip_text(Some(&i18n("Save")));
+    let save_btn = gtk4::Button::with_label(&i18n("Save"));
     save_btn.update_property(&[gtk4::accessible::Property::Label(&i18n("Save"))]);
     save_btn.add_css_class("suggested-action");
     dialog_pack_action(&header, &save_btn);
@@ -823,29 +824,17 @@ pub fn show_edit_group_dialog(
         );
     });
 
-    // SSH Jump Host dropdown — select from existing SSH connections
+    // SSH Jump Host dropdown — select from existing SSH connections, each named
+    // with its group. The group's own gateways stay listed even if the connection
+    // opted out of the pickers, or saving would store "(None)" (issue #465).
     let state_ref = state.borrow();
-    let mut jump_host_data: Vec<(Option<Uuid>, String)> = vec![(None, i18n("(None)"))];
-    let mut ssh_connections: Vec<&rustconn_core::Connection> = state_ref
-        .list_connections()
-        .into_iter()
-        .filter(|c| c.protocol == rustconn_core::models::ProtocolType::Ssh)
-        .collect();
-    ssh_connections.sort_by_key(|c| c.name.to_lowercase());
-    for conn in &ssh_connections {
-        let label = if conn.name == conn.host {
-            conn.name.clone()
-        } else {
-            format!("{} ({})", conn.name, conn.host)
-        };
-        let label = if label.chars().count() > 50 {
-            let truncated: String = label.chars().take(49).collect();
-            format!("{truncated}…")
-        } else {
-            label
-        };
-        jump_host_data.push((Some(conn.id), label));
-    }
+    let mut kept_gateways: Vec<Uuid> = group.ssh_fallback_jump_host_ids.clone();
+    kept_gateways.extend(group.ssh_jump_host_id);
+    let jump_host_data = crate::dialogs::widgets::jump_host_choices(
+        &state_ref.list_connections_owned(),
+        &state_ref.list_groups_owned(),
+        &kept_gateways,
+    );
     drop(state_ref);
 
     let jump_host_strings: Vec<&str> = jump_host_data.iter().map(|(_, s)| s.as_str()).collect();
@@ -978,6 +967,41 @@ pub fn show_edit_group_dialog(
     auth_method_row.connect_selected_notify(move |row| {
         update_fn(row.selected());
     });
+
+    // Group-level "Offer as Jump Host" (issue #465). Outside the SSH expander on
+    // purpose: switching the expander off clears every field inside it, and
+    // this choice is about which connections the pickers list, not about the
+    // SSH settings the group hands down. 0 = inherit, 1 = offer, 2 = don't.
+    let parent_offers = {
+        let state_ref = state.borrow();
+        let all_groups = state_ref.list_groups_owned();
+        group.parent_id.is_none_or(|parent| {
+            rustconn_core::connection::group_offers_jump_hosts(parent, &all_groups)
+        })
+    };
+    let jump_offer_list =
+        gtk4::StringList::new(&[&i18n("Inherit"), &i18n("Offer"), &i18n("Don't offer")]);
+    let jump_offer_row = adw::ComboRow::builder()
+        .title(i18n("Offer as Jump Host"))
+        .model(&jump_offer_list)
+        .build();
+    jump_offer_row.set_selected(match group.offer_as_jump_host {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    });
+    let jump_offer_subtitle = move |selected: u32| {
+        if selected == 0 && !parent_offers {
+            i18n("Inherited from a parent group: not offered")
+        } else {
+            i18n("Whether SSH connections in this group are listed when choosing a jump host")
+        }
+    };
+    jump_offer_row.set_subtitle(&jump_offer_subtitle(jump_offer_row.selected()));
+    jump_offer_row.connect_selected_notify(move |row| {
+        row.set_subtitle(&jump_offer_subtitle(row.selected()));
+    });
+    ssh_settings_group.add(&jump_offer_row);
 
     // === Cloud Sync Section (root groups only) ===
     let sync_content = make_page_content();
@@ -1674,6 +1698,7 @@ pub fn show_edit_group_dialog(
     let credentials_expander_clone = credentials_expander;
     let ssh_expander_clone = ssh_expander;
     let ssh_jump_host_dropdown_clone = ssh_jump_host_dropdown;
+    let jump_offer_row_clone = jump_offer_row;
     let variable_dropdown_clone = variable_dropdown;
     let dynamic_expander_clone = dynamic_expander;
     let dynamic_script_row_clone = dynamic_script_row;
@@ -1867,6 +1892,13 @@ pub fn show_edit_group_dialog(
                     updated.ssh_fallback_jump_host_ids = Vec::new();
                     updated.ssh_agent_socket = None;
                 }
+
+                // Independent of the SSH expander, like the row itself.
+                updated.offer_as_jump_host = match jump_offer_row_clone.selected() {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
 
                 // Update Cloud Sync mode (only meaningful for root groups)
                 updated.sync_mode = match sync_mode_row_clone.selected() {

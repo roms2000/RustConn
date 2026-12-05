@@ -2243,7 +2243,12 @@ pub fn reconnect_generic_vte_in_place(
             notebook
                 .display_connect_banner(session_id, &format!("{conn_msg}\r\n{cmd_msg}\r\n\r\n"));
 
-            notebook.spawn_serial(session_id, &command);
+            notebook.spawn_serial(
+                session_id,
+                &command,
+                serial_config.backspace_sends,
+                serial_config.delete_sends,
+            );
         }
         rustconn_core::ProtocolConfig::Kubernetes(_) => {
             let k8s = KubernetesProtocol::new();
@@ -2437,16 +2442,17 @@ fn launch_winrm(
     global_variables: &[Variable],
 ) -> bool {
     let Some(client) = rustconn_core::protocol::locate_winrm_client() else {
-        let hint = if rustconn_core::flatpak::is_flatpak() {
-            i18n(
+        use rustconn_core::protocol::WinRmHint;
+        let hint = match WinRmHint::current() {
+            WinRmHint::Flatpak => i18n(
                 "evil-winrm was not found on this computer. Install it outside the Flatpak, from your distribution or with: gem install evil-winrm. It must be on the PATH of your login shell on the host (set in ~/.profile, not only in ~/.bashrc).",
-            )
-        } else if rustconn_core::snap::is_snap() {
-            i18n(
+            ),
+            WinRmHint::Snap => i18n(
                 "evil-winrm cannot run inside the Snap. Connect to Windows over SSH instead, or use the Flatpak or a distribution package of RustConn",
-            )
-        } else {
-            i18n("evil-winrm is not installed. Install it with: gem install evil-winrm")
+            ),
+            WinRmHint::Native => i18n(
+                "evil-winrm is not installed. Install your distribution's package, if it has one, or run: gem install --user-install evil-winrm. Add the bin folder of your Ruby user gem directory (ruby -e 'puts Gem.user_dir') to the PATH of your login shell. On macOS use Homebrew's Ruby (brew install ruby), not the system Ruby.",
+            ),
         };
         notebook.display_connect_banner(session_id, &format!("{hint}\r\n"));
         sidebar.update_connection_status(&connection_id.to_string(), "failed");
@@ -3151,8 +3157,9 @@ pub fn start_serial_connection(
     let feedback = format!("{conn_msg}\r\n{cmd_msg}\r\n\r\n");
     notebook.display_connect_banner(session_id, &feedback);
 
-    // Spawn picocom
-    notebook.spawn_serial(session_id, &command);
+    // Spawn picocom, with the Backspace/Delete bytes this device expects (#464)
+    let (backspace_sends, delete_sends) = conn.protocol_config.erase_modes();
+    notebook.spawn_serial(session_id, &command, backspace_sends, delete_sends);
     // --- Status detection: mark the sidebar "connected" once the client is
     // established, as the Telnet connect and every in-place reconnect already
     // did. Without it the row stayed on the connecting icon for the whole

@@ -62,6 +62,7 @@ impl ConnectionDialog {
         ssh_agent_keys: &Rc<RefCell<Vec<rustconn_core::ssh_agent::AgentKey>>>,
         network_mode_row: &adw::ComboRow,
         fallback_jump_hosts: &crate::dialogs::widgets::FallbackJumpHostsEditor,
+        offer_as_jump_host_row: &adw::SwitchRow,
         ssh_jump_host_dropdown: &DropDown,
         ssh_proxy_entry: &Entry,
         ssh_proxy_command_entry: &Entry,
@@ -118,6 +119,7 @@ impl ConnectionDialog {
         rdp_mptcp_check: &adw::SwitchRow,
         rdp_fido2_check: &adw::SwitchRow,
         rdp_admin_session_check: &adw::SwitchRow,
+        rdp_view_only_check: &adw::SwitchRow,
         rdp_microphone_check: &adw::SwitchRow,
         rdp_smartcard_check: &adw::SwitchRow,
         rdp_load_balance_entry: &Entry,
@@ -209,6 +211,8 @@ impl ConnectionDialog {
         serial_parity_dropdown: &DropDown,
         serial_flow_control_dropdown: &DropDown,
         serial_custom_args_entry: &Entry,
+        serial_backspace_dropdown: &DropDown,
+        serial_delete_dropdown: &DropDown,
         k8s_kubeconfig_entry: &Entry,
         k8s_context_entry: &Entry,
         k8s_namespace_entry: &Entry,
@@ -307,6 +311,7 @@ impl ConnectionDialog {
         let ssh_agent_keys = ssh_agent_keys.clone();
         let network_mode_row = network_mode_row.clone();
         let fallback_jump_hosts = fallback_jump_hosts.clone();
+        let offer_as_jump_host_row = offer_as_jump_host_row.clone();
         let ssh_jump_host_dropdown = ssh_jump_host_dropdown.clone();
         let ssh_proxy_entry = ssh_proxy_entry.clone();
         let ssh_proxy_command_entry = ssh_proxy_command_entry.clone();
@@ -362,6 +367,7 @@ impl ConnectionDialog {
         let rdp_mptcp_check = rdp_mptcp_check.clone();
         let rdp_fido2_check = rdp_fido2_check.clone();
         let rdp_admin_session_check = rdp_admin_session_check.clone();
+        let rdp_view_only_check = rdp_view_only_check.clone();
         let rdp_microphone_check = rdp_microphone_check.clone();
         let rdp_smartcard_check = rdp_smartcard_check.clone();
         let rdp_load_balance_entry = rdp_load_balance_entry.clone();
@@ -454,6 +460,8 @@ impl ConnectionDialog {
         let serial_parity_dropdown = serial_parity_dropdown.clone();
         let serial_flow_control_dropdown = serial_flow_control_dropdown.clone();
         let serial_custom_args_entry = serial_custom_args_entry.clone();
+        let serial_backspace_dropdown = serial_backspace_dropdown.clone();
+        let serial_delete_dropdown = serial_delete_dropdown.clone();
         let k8s_kubeconfig_entry = k8s_kubeconfig_entry.clone();
         let k8s_context_entry = k8s_context_entry.clone();
         let k8s_namespace_entry = k8s_namespace_entry.clone();
@@ -571,6 +579,7 @@ impl ConnectionDialog {
                 ssh_agent_keys: &ssh_agent_keys,
                 network_mode_row: &network_mode_row,
                 fallback_jump_hosts: &fallback_jump_hosts,
+                offer_as_jump_host_row: &offer_as_jump_host_row,
                 ssh_jump_host_dropdown: &ssh_jump_host_dropdown,
                 ssh_proxy_entry: &ssh_proxy_entry,
                 ssh_proxy_command_entry: &ssh_proxy_command_entry,
@@ -626,6 +635,7 @@ impl ConnectionDialog {
                 rdp_mptcp_check: &rdp_mptcp_check,
                 rdp_fido2_check: &rdp_fido2_check,
                 rdp_admin_session_check: &rdp_admin_session_check,
+                rdp_view_only_check: &rdp_view_only_check,
                 rdp_microphone_check: &rdp_microphone_check,
                 rdp_smartcard_check: &rdp_smartcard_check,
                 rdp_load_balance_entry: &rdp_load_balance_entry,
@@ -716,6 +726,8 @@ impl ConnectionDialog {
                 serial_parity_dropdown: &serial_parity_dropdown,
                 serial_flow_control_dropdown: &serial_flow_control_dropdown,
                 serial_custom_args_entry: &serial_custom_args_entry,
+                serial_backspace_dropdown: &serial_backspace_dropdown,
+                serial_delete_dropdown: &serial_delete_dropdown,
                 k8s_kubeconfig_entry: &k8s_kubeconfig_entry,
                 k8s_context_entry: &k8s_context_entry,
                 k8s_namespace_entry: &k8s_namespace_entry,

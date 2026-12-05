@@ -8,6 +8,7 @@ mod codec;
 mod completions;
 #[cfg(feature = "client-launch")]
 mod connect;
+mod credential_move;
 mod delete;
 mod duplicate;
 mod dynamic_folder;
@@ -174,6 +175,9 @@ pub fn dispatch(
             serial_parity,
             serial_flow_control,
             serial_custom_arg,
+            backspace_sends,
+            delete_sends,
+            offer_as_jump_host,
             rdp_display_mode,
             rdp_resolution,
             rdp_freerdp_client,
@@ -317,6 +321,11 @@ pub fn dispatch(
                     serial_parity: serial_parity.as_deref(),
                     serial_flow_control: serial_flow_control.as_deref(),
                     serial_custom_arg: &serial_custom_arg,
+                    terminal: add::TerminalOptions {
+                        backspace_sends: backspace_sends.as_deref(),
+                        delete_sends: delete_sends.as_deref(),
+                        offer_as_jump_host,
+                    },
                     rdp_display_mode: rdp_display_mode.as_deref(),
                     rdp_resolution: rdp_resolution.as_deref(),
                     rdp_freerdp_client: rdp_freerdp_client.as_deref(),
@@ -508,6 +517,9 @@ pub fn dispatch(
             serial_parity,
             serial_flow_control,
             serial_custom_arg,
+            backspace_sends,
+            delete_sends,
+            offer_as_jump_host,
             rdp_display_mode,
             rdp_resolution,
             rdp_freerdp_client,
@@ -645,6 +657,11 @@ pub fn dispatch(
                 serial_parity: serial_parity.as_deref(),
                 serial_flow_control: serial_flow_control.as_deref(),
                 serial_custom_arg: &serial_custom_arg,
+                terminal: add::TerminalOptions {
+                    backspace_sends: backspace_sends.as_deref(),
+                    delete_sends: delete_sends.as_deref(),
+                    offer_as_jump_host,
+                },
                 rdp_display_mode: rdp_display_mode.as_deref(),
                 rdp_resolution: rdp_resolution.as_deref(),
                 rdp_freerdp_client: rdp_freerdp_client.as_deref(),
