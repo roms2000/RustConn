@@ -1,14 +1,14 @@
 //! The main window's header bar and tab bar while the window is fullscreen
 //! (issue #354), and the header bar of a detached session window.
 //!
-//! Fullscreen hides the window's chrome — the header bar and, since the
-//! follow-up on the same issue, the tab bar under it — so an embedded RDP or VNC
-//! session is not cut by fixed strips of application controls. Both rows live
-//! in one [`gtk4::Revealer`], the first top bar of the main
-//! [`adw::ToolbarView`]; entering fullscreen moves the tab bar into that
-//! revealer under the header, and leaving it puts the tab bar back above the
-//! tab view. The two rows therefore always appear and disappear together, as
-//! one block, which is what GNOME Web does with its fullscreen tab bar.
+//! Fullscreen hides the window's chrome — the header bar and the tab bar — so
+//! an embedded RDP or VNC session is not cut by fixed strips of application
+//! controls. Both live in one [`gtk4::Revealer`], the first top bar of the main
+//! [`adw::ToolbarView`]: in fullscreen `TabDock` (`tab_dock.rs`) puts the tab
+//! bar in the header bar itself, or on a narrow window in a second row under
+//! it inside this revealer. Either way the tabs appear and disappear with the
+//! header, as one block, which is what GNOME Web does with its fullscreen tab
+//! bar.
 //!
 //! The banners stacked under the chrome in the same toolbar view stay where they
 //! are, because two of them must never be missed — the group broadcast banner
@@ -40,10 +40,10 @@
 //!
 //! While fullscreen the header also carries Minimize and Leave Fullscreen
 //! buttons, the counterparts of those on Remote Desktop Connection's connection
-//! bar. The native window controls follow the desktop's button layout, which on
-//! GNOME is Close alone, so Minimize is added where that layout has none; and
-//! leaving must not depend on F11, which keyboard passthrough sends to the
-//! session.
+//! bar. The merged row has no window controls in fullscreen, and a header bar
+//! has only those of the desktop's button layout, which on GNOME is Close alone,
+//! so Minimize is added wherever there is no native one; and leaving must not
+//! depend on F11, which keyboard passthrough sends to the session.
 //!
 //! The sidebar has a header bar of its own, which this revealer does not hold,
 //! so entering fullscreen hides the sidebar too and leaving it brings the
@@ -70,6 +70,9 @@ use crate::terminal::TerminalNotebook;
 /// would cover them with the chrome every time the user aimed there.
 const REVEAL_EDGE_PX: f64 = 2.0;
 
+/// A pointer that leaves the window no lower than this, in logical pixels,
+/// left through the top edge, and reveals the chrome as reaching the edge does.
+const LEAVE_TOP_PX: f64 = 24.0;
 /// How long the chrome waits, once the pointer has moved below it, before it
 /// slides away. With two rows it is easy to overshoot the bottom one by a few
 /// pixels on the way to a tab; this lets the pointer come back without the
@@ -84,43 +87,79 @@ const TAB_SWITCH_LINGER: Duration = Duration::from_millis(1500);
 /// so the window's two kinds of revealed controls move at the same speed.
 const SLIDE_MS: u32 = 150;
 
+/// Adds a widget to the end side of a header bar.
+///
+/// In the main window that is the end-side box, so the widget moves with the
+/// other buttons when the tabs merge into one row with them (fullscreen does,
+/// issue #606).
+fn pack_at_end(header_bar: &adw::HeaderBar, widget: &impl IsA<gtk4::Widget>) {
+    match super::find_named(header_bar.upcast_ref(), super::HEADER_END_BOX)
+        .and_downcast::<gtk4::Box>()
+    {
+        Some(end_box) => end_box.prepend(widget),
+        None => header_bar.pack_end(widget),
+    }
+}
+
 /// Adds the Leave Fullscreen and Minimize buttons to a header bar, shown only
-/// while `window` is fullscreen — and Minimize only where the desktop's own
-/// window controls have none, as on a stock GNOME desktop.
+/// while `window` is fullscreen — and Minimize only where no native button is on
+/// screen: the desktop's button layout has none, as on a stock GNOME desktop, or
+/// the header bar that holds it is hidden because the tabs took its place.
 pub fn add_window_buttons(header_bar: &adw::HeaderBar, window: &adw::ApplicationWindow) {
-    let add = |icon: &str, label: &str, action: &str, wanted: fn() -> bool| {
+    let add = |icon: &str, label: &str, action: &str| {
         let button = gtk4::Button::from_icon_name(icon);
         button.set_action_name(Some(action));
         button.set_tooltip_text(Some(label));
         button.update_property(&[gtk4::accessible::Property::Label(label)]);
-        window
-            .bind_property("fullscreened", &button, "visible")
-            .transform_to(move |_, fullscreen: bool| Some(fullscreen && wanted()))
-            .sync_create()
-            .build();
-        header_bar.pack_end(&button);
+        pack_at_end(header_bar, &button);
+        button
     };
 
     // The action is the one F11 runs.
-    add(
+    let leave = add(
         "window-restore-symbolic",
         &i18n("Leave Fullscreen"),
         "win.toggle-fullscreen",
-        || true,
     );
+    window
+        .bind_property("fullscreened", &leave, "visible")
+        .sync_create()
+        .build();
+
+    // macOS does not minimize a window that is in fullscreen.
+    if cfg!(target_os = "macos") {
+        return;
+    }
     // GTK's own action, the one behind the native button.
-    add(
+    let minimize = add(
         "window-minimize-symbolic",
         &i18n("Minimize"),
         "window.minimize",
-        || {
-            // macOS does not minimize a window that is in fullscreen.
-            cfg!(not(target_os = "macos"))
-                && !gtk4::Settings::default()
-                    .and_then(|settings| settings.gtk_decoration_layout())
-                    .is_some_and(|layout| layout_has_minimize(&layout))
-        },
     );
+    minimize.set_visible(false);
+    let update = {
+        let window = window.downgrade();
+        let header_bar = header_bar.downgrade();
+        let minimize = minimize.downgrade();
+        move || {
+            let (Some(window), Some(header_bar), Some(minimize)) =
+                (window.upgrade(), header_bar.upgrade(), minimize.upgrade())
+            else {
+                return;
+            };
+            let native = header_bar.get_visible()
+                && gtk4::Settings::default()
+                    .and_then(|settings| settings.gtk_decoration_layout())
+                    .is_some_and(|layout| layout_has_minimize(&layout));
+            minimize.set_visible(window.is_fullscreen() && !native);
+        }
+    };
+    update();
+    {
+        let update = update.clone();
+        window.connect_fullscreened_notify(move |_| update());
+    }
+    header_bar.connect_visible_notify(move |_| update());
 }
 
 /// Whether a `gtk-decoration-layout` string such as
@@ -132,11 +171,26 @@ fn layout_has_minimize(layout: &str) -> bool {
 }
 
 /// The block of window chrome that fullscreen hides: the header bar, and in
-/// the main window's fullscreen the tab bar under it.
+/// the main window's fullscreen the tab bar with it.
 pub struct Chrome {
     revealer: gtk4::Revealer,
     rows: gtk4::Box,
+    pin_button: gtk4::ToggleButton,
+    macos_spacer: gtk4::Box,
 }
+
+/// Height of the empty row above the chrome in fullscreen on macOS, in logical
+/// pixels: the title bar macOS slides down over a fullscreen window when the
+/// pointer reaches the top edge — the same moment the chrome reveals. The row
+/// sits under that title bar, so the tabs below it stay in view, and both go
+/// away together when the pointer leaves. The menu bar above the title bar
+/// needs no room here: macOS moves the window's content down by its height
+/// itself (measured on a notched MacBook, 0.29.2 testing).
+///
+/// ponytail: one height for every Mac, the title bar's. The exact value per
+/// screen would need AppKit through a `-sys` crate; add one if a band of
+/// header colour, or a covered tab, shows on other Macs.
+const MACOS_SYSTEM_STRIP_PX: i32 = 30;
 
 impl Chrome {
     /// Wraps `header_bar` in the revealer that is added to the toolbar view as
@@ -147,9 +201,29 @@ impl Chrome {
     /// direct child.
     pub fn new(header_bar: &adw::HeaderBar, window: &adw::ApplicationWindow) -> Self {
         let rows = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        // Shown only in fullscreen on macOS; see `MACOS_SYSTEM_STRIP_PX`.
+        let macos_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        macos_spacer.set_height_request(MACOS_SYSTEM_STRIP_PX);
+        macos_spacer.set_visible(false);
+        rows.append(&macos_spacer);
         rows.append(header_bar);
 
         add_window_buttons(header_bar, window);
+        // Keeps the chrome up in fullscreen until toggled off, for when the
+        // top-edge reveal is in the way or does not fire — on macOS the system
+        // menu bar can take the pointer before it reaches the window's edge.
+        // Shown only while fullscreen.
+        let pin_button = gtk4::ToggleButton::new();
+        pin_button.set_icon_name("view-pin-symbolic");
+        pin_button.set_tooltip_text(Some(&i18n("Keep Header Bar Visible")));
+        pin_button.update_property(&[gtk4::accessible::Property::Label(&i18n(
+            "Keep Header Bar Visible",
+        ))]);
+        window
+            .bind_property("fullscreened", &pin_button, "visible")
+            .sync_create()
+            .build();
+        pack_at_end(header_bar, &pin_button);
 
         // Slide rather than crossfade: a crossfading revealer keeps its full
         // height while hidden, which would leave an empty raised strip — and an
@@ -162,12 +236,22 @@ impl Chrome {
         revealer.set_reveal_child(true);
         revealer.set_child(Some(&rows));
 
-        Self { revealer, rows }
+        Self {
+            revealer,
+            rows,
+            pin_button,
+            macos_spacer,
+        }
     }
 
     /// The widget to add as the toolbar view's top bar.
     pub fn widget(&self) -> &gtk4::Revealer {
         &self.revealer
+    }
+    /// The revealer's rows: the header bar, and the tab bar when `TabDock`
+    /// puts it under the header (fullscreen on a narrow window).
+    pub(super) fn rows(&self) -> &gtk4::Box {
+        &self.rows
     }
 }
 
@@ -185,13 +269,11 @@ pub(super) fn install(
     menu_button: &gtk4::MenuButton,
     notebook: &TerminalNotebook,
 ) {
-    let panels = MainPanels {
+    let sidebar = Sidebar {
         split_view: split_view.downgrade(),
-        sidebar_before_fullscreen: Cell::new(None),
-        tab_bar: notebook.tab_bar().clone(),
-        tab_bar_home: notebook.widget().clone(),
+        shown_before: Cell::new(None),
     };
-    let state = install_chrome(window, toolbar_view, chrome, menu_button, Some(panels));
+    let state = install_chrome(window, toolbar_view, chrome, menu_button, Some(sidebar));
 
     // A breakpoint that starts or stops applying resets `collapsed`, and the
     // window gets its fullscreen size only after `fullscreened` changed.
@@ -276,7 +358,7 @@ fn install_chrome(
     toolbar_view: &adw::ToolbarView,
     chrome: Chrome,
     menu_button: &gtk4::MenuButton,
-    panels: Option<MainPanels>,
+    sidebar: Option<Sidebar>,
 ) -> Rc<State> {
     // Observes drags over the window without taking part in them; see
     // `State::in_use`.
@@ -286,9 +368,11 @@ fn install_chrome(
     let state = Rc::new(State {
         window: window.downgrade(),
         toolbar_view: toolbar_view.clone(),
-        panels,
+        sidebar,
         revealer: chrome.revealer,
         rows: chrome.rows,
+        pin_button: chrome.pin_button.clone(),
+        macos_spacer: chrome.macos_spacer,
         drop_motion,
         // Starts "far below the top bars", so chrome opened with F10 before the
         // pointer has moved hides when its menu closes instead of staying up
@@ -299,6 +383,14 @@ fn install_chrome(
     });
 
     state.apply_fullscreen(window.is_fullscreen());
+    {
+        let state = Rc::downgrade(&state);
+        chrome.pin_button.connect_toggled(move |_| {
+            if let Some(state) = state.upgrade() {
+                state.apply_pin();
+            }
+        });
+    }
     {
         let state = Rc::clone(&state);
         window.connect_fullscreened_notify(move |win| {
@@ -338,6 +430,16 @@ fn install_chrome(
         // the real height when the pointer comes back.
         let state = Rc::clone(&state);
         motion.connect_leave(move |_| {
+            // Leaving through the top edge counts as reaching it: a quick
+            // flick can skip the last few pixels, and on macOS the menu bar
+            // macOS slides down takes the pointer there, so the motion handler
+            // never sees `REVEAL_EDGE_PX`. The chrome comes up and stays until
+            // the pointer is back and below it.
+            if state.is_fullscreen() && state.last_pointer_y.get() <= LEAVE_TOP_PX {
+                state.last_pointer_y.set(0.0);
+                state.show(true);
+                return;
+            }
             state.last_pointer_y.set(f64::INFINITY);
             if state.is_fullscreen() && state.revealer.reveals_child() {
                 state.schedule_hide_if_idle();
@@ -390,28 +492,27 @@ fn install_chrome(
     state
 }
 
-/// What only the main window has: the sidebar and the tab bar.
-struct MainPanels {
+/// The main window's sidebar, which fullscreen lays over the session.
+struct Sidebar {
     /// The window's split view; weak, it is the window's own descendant.
     split_view: glib::WeakRef<adw::OverlaySplitView>,
     /// Whether the sidebar was shown when fullscreen began; `None` once that
     /// has been put back.
-    sidebar_before_fullscreen: Cell<Option<bool>>,
-    tab_bar: adw::TabBar,
-    /// Where the tab bar lives outside fullscreen — the notebook's container,
-    /// as its first child, above the tab view.
-    tab_bar_home: gtk4::Box,
+    shown_before: Cell<Option<bool>>,
 }
 
 /// Everything the fullscreen chrome handlers share.
 struct State {
     window: glib::WeakRef<adw::ApplicationWindow>,
+    /// The empty row above the chrome, visible only in fullscreen on macOS.
+    macos_spacer: gtk4::Box,
+    /// Keeps the chrome shown while active; visible only while fullscreen.
+    pin_button: gtk4::ToggleButton,
     toolbar_view: adw::ToolbarView,
-    /// `None` for a detached session window.
-    panels: Option<MainPanels>,
+    /// `None` in a detached session window, which has no sidebar.
+    sidebar: Option<Sidebar>,
     revealer: gtk4::Revealer,
-    /// The revealer's child: the header bar, and in the main window's
-    /// fullscreen the tab bar.
+    /// The revealer's child: the header bar, and in fullscreen the tab bar.
     rows: gtk4::Box,
     drop_motion: gtk4::DropControllerMotion,
     /// Last pointer height over the window.
@@ -441,15 +542,17 @@ impl State {
     /// every frame of the animation.
     fn apply_fullscreen(&self, fullscreen: bool) {
         self.cancel_hide();
+        self.macos_spacer
+            .set_visible(fullscreen && cfg!(target_os = "macos"));
         if fullscreen {
             self.toolbar_view
                 .set_top_bar_style(adw::ToolbarStyle::Raised);
-            self.toolbar_view.set_extend_content_to_top_edge(true);
-            self.dock_tab_bar(true);
-            self.set_revealed(false, false);
+            // Pinned chrome takes its own room instead of covering the session.
+            let pinned = self.pinned();
+            self.toolbar_view.set_extend_content_to_top_edge(!pinned);
+            self.set_revealed(pinned, false);
         } else {
             self.set_revealed(true, false);
-            self.dock_tab_bar(false);
             self.toolbar_view.set_extend_content_to_top_edge(false);
             self.toolbar_view.set_top_bar_style(adw::ToolbarStyle::Flat);
         }
@@ -466,14 +569,14 @@ impl State {
     /// from both on every change of either: a narrow window keeps its overlaid
     /// sidebar, and a wide one always gets the sidebar beside the session back.
     fn sync_sidebar(&self) {
-        let (Some(window), Some(panels)) = (self.window.upgrade(), self.panels.as_ref()) else {
+        let (Some(window), Some(sidebar)) = (self.window.upgrade(), self.sidebar.as_ref()) else {
             return;
         };
-        let Some(split_view) = panels.split_view.upgrade() else {
+        let Some(split_view) = sidebar.split_view.upgrade() else {
             return;
         };
         let narrow = window.current_breakpoint().is_some();
-        let before = &panels.sidebar_before_fullscreen;
+        let before = &sidebar.shown_before;
         if window.is_fullscreen() {
             // Beside the session means fullscreen has just begun, or a
             // breakpoint that stopped applying has put its own values back.
@@ -494,41 +597,11 @@ impl State {
     /// Closes the sidebar if fullscreen has laid it over the session.
     fn hide_overlaid_sidebar(&self) {
         if let Some(split_view) = self
-            .panels
+            .sidebar
             .as_ref()
-            .and_then(|panels| panels.split_view.upgrade())
+            .and_then(|sidebar| sidebar.split_view.upgrade())
         {
             split_view.set_show_sidebar(false);
-        }
-    }
-
-    /// Moves the tab bar under the header (`true`) or back above the tab view.
-    ///
-    /// The tab bar stays bound to its tab view through `AdwTabBar:view`, and the
-    /// `tab` action group the context menu uses is inserted on the tab bar
-    /// itself, so both travel with it.
-    fn dock_tab_bar(&self, in_chrome: bool) {
-        let Some(MainPanels {
-            tab_bar,
-            tab_bar_home,
-            ..
-        }) = &self.panels
-        else {
-            return;
-        };
-        let (from, to) = if in_chrome {
-            (tab_bar_home, &self.rows)
-        } else {
-            (&self.rows, tab_bar_home)
-        };
-        if tab_bar.parent().as_ref() != Some(from.upcast_ref::<gtk4::Widget>()) {
-            return;
-        }
-        from.remove(tab_bar);
-        if in_chrome {
-            to.append(tab_bar);
-        } else {
-            to.prepend(tab_bar);
         }
     }
 
@@ -569,11 +642,30 @@ impl State {
     /// menu button when its popover closes, so a focus rule would keep the
     /// chrome pinned after every menu use until the user clicked somewhere else.
     fn in_use(&self) -> bool {
-        self.tab_menu_open.get()
+        self.pinned()
+            || self.tab_menu_open.get()
             || self.drop_motion.contains_pointer()
             || contains_active_menu(self.rows.upcast_ref::<gtk4::Widget>())
     }
 
+    fn pinned(&self) -> bool {
+        self.pin_button.is_active()
+    }
+    /// Pins or releases the chrome. Pinned, it stays shown and the session
+    /// starts below it rather than under it — one resize of the session, which
+    /// pinning asks for. Released, it hides as usual once the pointer is below.
+    fn apply_pin(self: &Rc<Self>) {
+        if !self.is_fullscreen() {
+            return;
+        }
+        let pinned = self.pinned();
+        self.toolbar_view.set_extend_content_to_top_edge(!pinned);
+        if pinned {
+            self.show(false);
+        } else {
+            self.hide_soon_if_pointer_below();
+        }
+    }
     /// Hides the chrome after [`HIDE_DELAY`] when a menu has just closed and the
     /// pointer is not up in the top bars.
     fn hide_soon_if_pointer_below(self: &Rc<Self>) {

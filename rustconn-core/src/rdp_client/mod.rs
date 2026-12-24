@@ -67,7 +67,6 @@ pub mod kerberos;
 pub mod keyboard_layout;
 #[cfg(feature = "rdp-embedded")]
 pub mod microphone;
-pub mod multimonitor;
 // Opt-in, explicit-consent downloader for Cisco's official OpenH264 binary.
 // Deliberately NOT gated behind `gfx-h264`: the GUI loader wiring in
 // `gfx_handler` needs it, but so does the headless `rustconn-cli` build (which
@@ -95,10 +94,11 @@ pub use event::{
     create_frame_update_with_conversion,
 };
 pub use failure::{
-    AUTO_RECONNECT_MAX_ATTEMPTS, AuthFailureKind, RdpFailureClass, auto_reconnect_delay,
-    classify_auth_failure, classify_rdp_failure, is_authentication_failure,
-    is_license_exchange_failure, is_standard_security_only, server_requires_nla, split_error_cause,
-    warrants_nla_external_fallback, warrants_tls_only_fallback, warrants_tls_only_stall_fallback,
+    AUTO_RECONNECT_MAX_ATTEMPTS, AuthFailureKind, FirstFrameWatchdog, RdpFailureClass,
+    auto_reconnect_delay, classify_auth_failure, classify_rdp_failure, first_frame_watchdog_action,
+    is_authentication_failure, is_license_exchange_failure, is_standard_security_only,
+    server_requires_nla, split_error_cause, warrants_nla_external_fallback,
+    warrants_tls_only_fallback, warrants_tls_only_stall_fallback,
 };
 pub use gateway::{
     GatewayAuthMethod, GatewayConfig, GatewayError, GatewayState, resolve_gateway_user,
@@ -111,7 +111,6 @@ pub use kerberos::{
     kerberos_realm, kerberos_settings_for, normalize_kdc_url,
 };
 pub use keyboard_layout::{LAYOUT_US_ENGLISH, detect_keyboard_layout, xkb_name_to_klid};
-pub use multimonitor::{MonitorArrangement, MonitorDefinition, MonitorLayout};
 pub use quick_actions::{
     QUICK_ACTIONS, QuickAction, build_enter_sequence, build_hotkey_sequence, build_open_run_dialog,
     run_command_for,

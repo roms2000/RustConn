@@ -200,7 +200,13 @@ impl ConnectionDialog {
 
         // Header bar: Cancel and Test at the start, the primary Create/Save
         // button at the end (the layout of Batch Edit and Key Setup).
-        let header = adw::HeaderBar::new();
+        // No window close button: Cancel already closes the editor, and a second
+        // control for the same thing (× on Linux, the red dot side on macOS) is
+        // what Key Setup and the passphrase dialog leave out too.
+        let header = adw::HeaderBar::builder()
+            .show_end_title_buttons(false)
+            .show_start_title_buttons(false)
+            .build();
         let cancel_btn = Button::with_label(&i18n("Cancel"));
         {
             let dialog = dialog.clone();
@@ -228,8 +234,16 @@ impl ConnectionDialog {
     pub(super) fn create_view_stack(
         dialog: &adw::Dialog,
         header: &adw::HeaderBar,
-    ) -> adw::ViewStack {
+    ) -> (adw::ViewStack, adw::Banner) {
         let view_stack = adw::ViewStack::new();
+        // The dialog has a fixed content size and every page brings its own
+        // ScrolledWindow, so nothing needs the stack to be as large as its
+        // largest page. Homogeneous (the default) makes GTK measure every
+        // page — the whole editor, hidden tabs included — each time the
+        // dialog is presented or resized; on an M1 Pro that measuring was
+        // ~150 ms of the ~260 ms the GTK thread was blocked per Edit click.
+        view_stack.set_hhomogeneous(false);
+        view_stack.set_vhomogeneous(false);
 
         // Bottom tab bar — always visible (GNOME HIG for dialogs with many pages)
         let view_switcher_bar = adw::ViewSwitcherBar::builder()
@@ -247,17 +261,29 @@ impl ConnectionDialog {
         main_box.set_width_request(360);
         main_box.set_height_request(400);
         main_box.append(header);
+        // Shown by `set_connection` for a connection a dynamic folder made: a
+        // refresh recreates those from the folder's output, keeping only the
+        // credentials (`dynamic_folder::keep_user_credentials`).
+        let dynamic_banner = crate::toast::plain_banner(&i18n(
+            "Created by a dynamic folder. A refresh keeps the credentials set here and replaces other changes.",
+        ));
+        main_box.append(&dynamic_banner);
         view_stack.set_vexpand(true);
         main_box.append(&view_stack);
         main_box.append(&view_switcher_bar);
         dialog.set_child(Some(&main_box));
 
-        view_stack
+        (view_stack, dynamic_banner)
     }
 
     /// Creates the protocol stack and adds it to the view stack
     pub(super) fn create_protocol_stack(view_stack: &adw::ViewStack) -> Stack {
         let protocol_stack = Stack::new();
+        // Only the selected protocol's page is measured, not all of them; the
+        // ScrolledWindow below absorbs the difference in height. See
+        // `create_view_stack` for the numbers.
+        protocol_stack.set_hhomogeneous(false);
+        protocol_stack.set_vhomogeneous(false);
         let scrolled = ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -323,6 +349,19 @@ impl ConnectionDialog {
                 is_custom_command_provider(zt_dropdown),
             );
         });
+
+        // The handlers above run only when the selection *changes*. The
+        // dropdown starts on SSH and an SSH connection leaves it there, so
+        // without this pass the editor opened with every row in its built
+        // state — the Windows Domain row among them — until another protocol
+        // was picked and SSH picked again.
+        if let Some(protocol_id) = Self::protocol_id_at(dropdown.selected()) {
+            Self::apply_general_field_visibility(
+                fields,
+                protocol_id,
+                is_custom_command_provider(zt_provider_dropdown),
+            );
+        }
 
         // Picking or clearing a Jump Host decides whether fallbacks apply.
         for jump_host_dropdown in fields.jump_host_dropdowns.all() {

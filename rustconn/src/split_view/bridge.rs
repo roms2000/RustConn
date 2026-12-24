@@ -53,6 +53,159 @@ pub fn get_tab_color_class(color_index: usize) -> &'static str {
         .map_or("tab-split-blue", |(_, tab_class)| tab_class)
 }
 
+/// The colour of the View Only eye, `#c06838`.
+///
+/// It follows the rule on `SPLIT_COLOR_VALUES` below, at least 3:1 contrast
+/// against both white and `#222226`, so the eye reads on selected and
+/// unselected tabs in both themes. The contrast test reads it from here.
+const VIEW_ONLY_EYE_COLOR: (u8, u8, u8) = (0xc0, 0x68, 0x38);
+
+/// Builds the View Only eye indicator: a fixed-colour eye glyph.
+///
+/// Generated pixels rather than a theme icon on purpose — the state must
+/// read the same whether the tab is selected or not, and symbolic icons
+/// recolour per state while emoji fonts render differently per setup. One
+/// fixed colour (`VIEW_ONLY_EYE_COLOR`) reads the same in both tab states.
+#[must_use]
+pub fn create_view_only_icon(size: u32) -> Option<gtk4::gio::Icon> {
+    // The refresh runs on every tab switch and every resolution change, and
+    // the pixels never change for a given size — encode once, reuse after.
+    thread_local! {
+        static EYE_BY_SIZE: RefCell<HashMap<u32, gtk4::gio::Icon>> = RefCell::new(HashMap::new());
+    }
+    if let Some(cached) = EYE_BY_SIZE.with(|cell| cell.borrow().get(&size).cloned()) {
+        return Some(cached);
+    }
+
+    let (r, g, b) = VIEW_ONLY_EYE_COLOR;
+
+    let mut rgba_data = vec![0u8; (size * size * 4) as usize];
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    let (rx, ry) = (size as f32 * 0.44, size as f32 * 0.29);
+    let pupil = size as f32 * 0.15;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx / rx).hypot(dy / ry);
+            let pupil_d = dx.hypot(dy);
+
+            let idx = ((y * size + x) * 4) as usize;
+            let alpha = if pupil_d <= pupil {
+                255u8
+            } else if (0.62..=1.25).contains(&d) {
+                // Anti-alias the outline edges
+                if d > 1.1 {
+                    (((1.25 - d) / 0.15) * 255.0) as u8
+                } else {
+                    255
+                }
+            } else {
+                0
+            };
+            rgba_data[idx] = r;
+            rgba_data[idx + 1] = g;
+            rgba_data[idx + 2] = b;
+            rgba_data[idx + 3] = alpha;
+        }
+    }
+
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_bytes(
+        &gtk4::glib::Bytes::from(&rgba_data),
+        gtk4::gdk_pixbuf::Colorspace::Rgb,
+        true,              // has_alpha
+        8,                 // bits_per_sample
+        size as i32,       // width
+        size as i32,       // height
+        (size * 4) as i32, // rowstride
+    );
+
+    // Save pixbuf to PNG bytes
+    let png_bytes = pixbuf.save_to_bufferv("png", &[]).ok()?;
+
+    // Create a BytesIcon from the PNG data
+    let bytes = gtk4::glib::Bytes::from(&png_bytes);
+    let icon = gtk4::gio::BytesIcon::new(&bytes).upcast::<gtk4::gio::Icon>();
+    EYE_BY_SIZE.with(|cell| cell.borrow_mut().insert(size, icon.clone()));
+    Some(icon)
+}
+
+/// The colour of the disconnected mark, `#d63a3a`.
+///
+/// Red, as the issue asks, with at least 3:1 contrast against both white
+/// (4.64) and `#222226` (3.42), so it reads on selected and unselected tabs in
+/// both themes (the rule on `SPLIT_COLOR_VALUES`). The brighter reds fail on
+/// the dark tab: `#e01b24` measures 2.7. The contrast test reads it from here.
+const DISCONNECTED_MARK_COLOR: (u8, u8, u8) = (0xd6, 0x3a, 0x3a);
+
+/// Builds the disconnected indicator: a red disc with a white cross.
+///
+/// The cross is the shape cue: the state must not rely on colour alone. Like
+/// the View Only eye it is generated pixels in one fixed colour, so it reads the
+/// same on every tab state. A theme icon would take the tab's text colour and
+/// be grey. Cached per size, as the pixels never change.
+#[must_use]
+pub fn create_disconnected_icon(size: u32) -> Option<gtk4::gio::Icon> {
+    thread_local! {
+        static MARK_BY_SIZE: RefCell<HashMap<u32, gtk4::gio::Icon>> = RefCell::new(HashMap::new());
+    }
+    if let Some(cached) = MARK_BY_SIZE.with(|cell| cell.borrow().get(&size).cloned()) {
+        return Some(cached);
+    }
+
+    let (r, g, b) = DISCONNECTED_MARK_COLOR;
+    let centre = size as f32 / 2.0;
+    let radius = centre - 1.0;
+    // The cross: two strokes of half-width `half` along the diagonals, kept
+    // inside the disc by `reach`.
+    let half = size as f32 * 0.075;
+    let reach = radius * 0.55;
+
+    let mut rgba_data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - centre;
+            let dy = y as f32 + 0.5 - centre;
+            let idx = ((y * size + x) * 4) as usize;
+
+            // Coverage of the disc (anti-aliased over its last pixel).
+            let disc = (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+            // Distance to the nearer diagonal, within the cross' reach.
+            let on_diagonal = (dx - dy).abs().min((dx + dy).abs()) / std::f32::consts::SQRT_2;
+            let within = dx.abs().max(dy.abs()) <= reach;
+            let cross = if within {
+                (half - on_diagonal + 0.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let mix =
+                |fg: u8, bg: u8| f32::from(fg).mul_add(cross, f32::from(bg) * (1.0 - cross)) as u8;
+            rgba_data[idx] = mix(0xff, r);
+            rgba_data[idx + 1] = mix(0xff, g);
+            rgba_data[idx + 2] = mix(0xff, b);
+            rgba_data[idx + 3] = (disc * 255.0) as u8;
+        }
+    }
+
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_bytes(
+        &gtk4::glib::Bytes::from(&rgba_data),
+        gtk4::gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        size as i32,
+        size as i32,
+        (size * 4) as i32,
+    );
+    let png_bytes = pixbuf.save_to_bufferv("png", &[]).ok()?;
+    let bytes = gtk4::glib::Bytes::from(&png_bytes);
+    let icon = gtk4::gio::BytesIcon::new(&bytes).upcast::<gtk4::gio::Icon>();
+    MARK_BY_SIZE.with(|cell| cell.borrow_mut().insert(size, icon.clone()));
+    Some(icon)
+}
+
 /// Color values for split pane indicators (RGB)
 ///
 /// GNOME palette shades with at least 3:1 contrast against both white and
@@ -1272,9 +1425,9 @@ impl SplitViewBridge {
     /// Draws the View Only eye in the header of each pane whose session is in
     /// `sessions`, and clears it everywhere else.
     ///
-    /// Called from the notebook's split title path, so a pane header and the
-    /// tab title read the same View Only state. A layout that is busy (borrowed
-    /// mutably) is skipped; the next title refresh catches up.
+    /// Called from the notebook's split title path with the notebook's View
+    /// Only state, the one the tab indicators read too. A layout that is busy
+    /// (borrowed mutably) is skipped; the next title refresh catches up.
     pub fn set_view_only_sessions(&self, sessions: &[Uuid]) {
         let Ok(adapter) = self.adapter.try_borrow() else {
             tracing::debug!("split view: layout busy, view-only headers not refreshed");
@@ -1895,9 +2048,7 @@ impl SplitViewBridge {
         content.set_margin_bottom(24);
         content.set_margin_start(24);
         content.set_margin_end(24);
-        content.set_halign(gtk4::Align::Center);
         content.set_valign(gtk4::Align::Start);
-        content.set_width_request(600);
 
         // Connection name header
         let name_label = gtk4::Label::builder()
@@ -1938,7 +2089,14 @@ impl SplitViewBridge {
         content.append(&basic_frame);
 
         // Wrap in scrolled window
-        scroll.set_child(Some(&content));
+        // A clamp, not a width request: a 600 px minimum inside a scroller
+        // that cannot scroll sideways was clipped in a narrow window.
+        let clamp = adw::Clamp::builder()
+            .maximum_size(600)
+            .tightening_threshold(400)
+            .child(&content)
+            .build();
+        scroll.set_child(Some(&clamp));
 
         let wrapper = GtkBox::new(Orientation::Vertical, 0);
         wrapper.set_hexpand(true);
@@ -2157,11 +2315,17 @@ impl SplitViewBridge {
         // welcome (and therefore the whole window) to their combined width
         // (#204). A flow box reports a single-button minimum width, letting the
         // window shrink down to what the header bar needs.
+        //
+        // Homogeneous: GTK 4.14 (Ubuntu 24.04) under-measures
+        // a non-homogeneous FlowBox that is centred, so the pills wrapped one per
+        // line into a height measured for one line and spilled over the Features
+        // and Keyboard Shortcuts columns below. Equal-width pills measure the
+        // same on every GTK version.
         let actions = gtk4::FlowBox::builder()
             .max_children_per_line(3)
             .min_children_per_line(1)
             .selection_mode(gtk4::SelectionMode::None)
-            .homogeneous(false)
+            .homogeneous(true)
             .column_spacing(12)
             .row_spacing(12)
             .halign(gtk4::Align::Center)
@@ -2188,6 +2352,7 @@ impl SplitViewBridge {
             .build();
         actions.insert(&import_btn, -1);
 
+        crate::dialogs::widgets::make_flow_box_layout_only(&actions);
         content.append(&actions);
 
         // Feature / shortcut / extras groups in a GtkFlowBox: three columns when
@@ -2211,6 +2376,7 @@ impl SplitViewBridge {
         columns.insert(&Self::build_welcome_features_column(), -1);
         columns.insert(&Self::build_welcome_shortcuts_column(), -1);
         columns.insert(&Self::build_welcome_extras_column(), -1);
+        crate::dialogs::widgets::make_flow_box_layout_only(&columns);
         content.append(&columns);
 
         // Hint at the bottom. Wrap it: a non-wrapping GtkLabel reports its full
@@ -2302,16 +2468,18 @@ impl SplitViewBridge {
             .title(i18n("Keyboard Shortcuts"))
             .build();
 
-        // Keys come from the live accelerators, so a rebinding in Settings shows
-        // here on the next window. An action without a key shows no key label.
-        let shortcuts: [(&str, String); 10] = [
+        // Keys come from the live accelerators. They are read each time the row
+        // is shown, not when it is built: the first window, and its welcome, is
+        // built before the application registers its accelerators, so reading
+        // them here showed no keys at all. Reading on map also picks up a
+        // rebinding made in Settings. An action without a key shows no label.
+        let shortcuts: [(&str, String); 9] = [
             ("win.new-connection", i18n("New connection")),
             ("win.quick-connect", i18n("Quick Connect")),
             ("win.command-palette", i18n("Command Palette")),
             ("win.local-shell", i18n("Local Shell")),
             ("win.search", i18n("Search")),
-            ("win.split-horizontal", i18n("Split Down")),
-            ("win.split-vertical", i18n("Split Right")),
+            ("win.split-vertical", i18n("Split vertical / horizontal")),
             ("win.toggle-passthrough", i18n("Disable shortcuts")),
             ("win.import", i18n("Import connections")),
             ("win.settings", i18n("Settings")),
@@ -2319,17 +2487,35 @@ impl SplitViewBridge {
 
         for (action, description) in &shortcuts {
             let row = adw::ActionRow::builder().title(description).build();
-            let Some(combo) = crate::i18n::accel_label(action) else {
-                shortcuts_group.add(&row);
-                continue;
-            };
             let label = gtk4::Label::builder()
-                .label(&combo)
                 // A key combo must never wrap character-by-character (#204);
                 // keep it on one line and let the row title take the slack.
                 .wrap(false)
                 .css_classes(["dim-label", "monospace"])
                 .build();
+            let show_keys = {
+                let action = *action;
+                move |label: &gtk4::Label| {
+                    let combo = crate::i18n::accel_label(action);
+                    let combo = if action == "win.split-vertical" {
+                        split_shortcuts(combo, crate::i18n::accel_label("win.split-horizontal"))
+                    } else {
+                        combo
+                    };
+                    label.set_label(combo.as_deref().unwrap_or_default());
+                    label.set_visible(combo.is_some());
+                }
+            };
+            show_keys(&label);
+            // On the row: a hidden label is never mapped, so it would not hear it.
+            row.connect_map({
+                let label = label.downgrade();
+                move |_| {
+                    if let Some(label) = label.upgrade() {
+                        show_keys(&label);
+                    }
+                }
+            });
             row.add_suffix(&label);
             #[cfg(target_os = "macos")]
             row.set_height_request(36);
@@ -2668,10 +2854,77 @@ impl SplitViewBridge {
                     .build();
                 content.append(&title);
 
+                // Search only once the list is long enough to scroll.
+                let show_search = available_sessions.len() > TAB_SEARCH_MIN_TABS;
+                let search = gtk4::SearchEntry::builder()
+                    .placeholder_text(i18n("Search tabs"))
+                    .visible(show_search)
+                    .build();
+                search.update_property(&[gtk4::accessible::Property::Label(&i18n("Search tabs"))]);
+                content.append(&search);
+
                 let list_box = gtk4::ListBox::builder()
                     .selection_mode(gtk4::SelectionMode::None)
                     .css_classes(["boxed-list"])
                     .build();
+                // The placeholder only answers a search; without the search
+                // entry it can never show, and a short list must not carry its
+                // 24 px of margin as a blank strip under the last row.
+                if show_search {
+                    list_box.set_placeholder(Some(
+                        &gtk4::Label::builder()
+                            .label(i18n("No matching tabs"))
+                            .css_classes(["dim-label"])
+                            .margin_top(12)
+                            .margin_bottom(12)
+                            .build(),
+                    ));
+                }
+                let query = Rc::new(RefCell::new(String::new()));
+                {
+                    let query = Rc::clone(&query);
+                    list_box.set_filter_func(move |row| {
+                        row.downcast_ref::<adw::ActionRow>()
+                            .is_none_or(|row| tab_title_matches(&row.title(), &query.borrow()))
+                    });
+                }
+                {
+                    let query = Rc::clone(&query);
+                    let list_box = list_box.clone();
+                    search.connect_search_changed(move |entry| {
+                        *query.borrow_mut() = entry.text().to_string();
+                        list_box.invalidate_filter();
+                    });
+                }
+                {
+                    // Enter takes the first tab that still matches.
+                    let list_box = list_box.clone();
+                    search.connect_activate(move |_| {
+                        let mut child = list_box.first_child();
+                        while let Some(widget) = child {
+                            if widget.is_child_visible()
+                                && let Some(row) = widget.downcast_ref::<adw::ActionRow>()
+                            {
+                                adw::prelude::ActionRowExt::activate(row);
+                                return;
+                            }
+                            child = widget.next_sibling();
+                        }
+                    });
+                }
+                {
+                    // Escape clears the query first and closes only when empty.
+                    let popover_weak = popover.downgrade();
+                    search.connect_stop_search(move |entry| {
+                        if entry.text().is_empty() {
+                            if let Some(pop) = popover_weak.upgrade() {
+                                pop.popdown();
+                            }
+                        } else {
+                            entry.set_text("");
+                        }
+                    });
+                }
 
                 for (session_id, session_name, protocol) in available_sessions {
                     let row = adw::ActionRow::builder()
@@ -2727,6 +2980,9 @@ impl SplitViewBridge {
                 });
 
                 popover.popup();
+                if show_search {
+                    search.grab_focus();
+                }
             });
     }
 
@@ -3047,6 +3303,22 @@ impl Default for SplitViewBridge {
     }
 }
 
+/// Tabs in the "Select Tab" list above which a search field is shown.
+///
+/// About six rows fit before the list scrolls (it is capped at 360 px).
+const TAB_SEARCH_MIN_TABS: usize = 6;
+
+/// Whether a tab title matches the search `query`: every whitespace-separated
+/// word of the query occurs in the title, ignoring case. An empty query matches
+/// everything.
+#[must_use]
+fn tab_title_matches(title: &str, query: &str) -> bool {
+    let title = title.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| title.contains(&word.to_lowercase()))
+}
+
 /// Decides where a keystroke typed in `source` is mirrored.
 ///
 /// `displayed` is every session shown in the split, `excluded` the sessions the
@@ -3066,6 +3338,44 @@ fn broadcast_targets(source: Uuid, displayed: &[Uuid], excluded: &HashSet<Uuid>)
         .collect()
 }
 
+fn split_shortcuts(vertical: Option<String>, horizontal: Option<String>) -> Option<String> {
+    match (vertical, horizontal) {
+        (Some(a), Some(b)) => {
+            if let (Some((prefix, _)), Some((other, key))) =
+                (a.rsplit_once('+'), b.rsplit_once('+'))
+                && prefix == other
+                && !key.is_empty()
+            {
+                return Some(format!("{a}/{key}"));
+            }
+            Some(format!("{a} / {b}"))
+        }
+        (a, b) => a.or(b),
+    }
+}
+#[cfg(test)]
+mod welcome_tests {
+    use super::split_shortcuts;
+    #[test]
+    fn split_keys_follow_both_bindings() {
+        for (a, b, expected) in [
+            (
+                Some("Ctrl+Shift+S"),
+                Some("Ctrl+Shift+H"),
+                Some("Ctrl+Shift+S/H"),
+            ),
+            (Some("Alt+S"), Some("Ctrl+H"), Some("Alt+S / Ctrl+H")),
+            (Some("F4"), None, Some("F4")),
+            (None, Some("F5"), Some("F5")),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                split_shortcuts(a.map(str::to_owned), b.map(str::to_owned)).as_deref(),
+                expected
+            );
+        }
+    }
+}
 #[cfg(test)]
 mod broadcast_target_tests {
     use std::collections::HashSet;
@@ -3251,5 +3561,95 @@ mod broadcast_gating_tests {
             1,
             "reset() leaves exactly one pane behind"
         );
+    }
+}
+
+#[cfg(test)]
+mod generated_icon_contrast_tests {
+    use super::*;
+
+    fn relative_luminance(colour: (u8, u8, u8)) -> f64 {
+        let channels = [
+            f64::from(colour.0) / 255.0,
+            f64::from(colour.1) / 255.0,
+            f64::from(colour.2) / 255.0,
+        ];
+        let linear: Vec<f64> = channels
+            .iter()
+            .map(|v| {
+                if *v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            })
+            .collect();
+        0.2126_f64.mul_add(
+            linear[0],
+            0.7152_f64.mul_add(linear[1], 0.0722_f64 * linear[2]),
+        )
+    }
+
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// The rule on `SPLIT_COLOR_VALUES`: generated tab markers need at least
+    /// 3:1 contrast against white and `#222226`, so they read on selected and
+    /// unselected tabs in both themes. The View Only eye obeys it too.
+    #[test]
+    fn generated_marker_colors_hold_three_to_one_on_both_tab_backgrounds() {
+        const WHITE: (u8, u8, u8) = (0xff, 0xff, 0xff);
+        const DARK: (u8, u8, u8) = (0x22, 0x22, 0x26);
+        for (index, colour) in SPLIT_COLOR_VALUES.iter().enumerate() {
+            let on_white = contrast(*colour, WHITE);
+            let on_dark = contrast(*colour, DARK);
+            assert!(
+                on_white >= 3.0 && on_dark >= 3.0,
+                "split colour {index} {colour:?}: {on_white:.2} on white, {on_dark:.2} on dark"
+            );
+        }
+        let eye = VIEW_ONLY_EYE_COLOR;
+        let on_white = contrast(eye, WHITE);
+        let on_dark = contrast(eye, DARK);
+        assert!(
+            on_white >= 3.0 && on_dark >= 3.0,
+            "the View Only eye {eye:?}: {on_white:.2} on white, {on_dark:.2} on dark"
+        );
+        let mark = DISCONNECTED_MARK_COLOR;
+        let on_white = contrast(mark, WHITE);
+        let on_dark = contrast(mark, DARK);
+        assert!(
+            on_white >= 3.0 && on_dark >= 3.0,
+            "the disconnected mark {mark:?}: {on_white:.2} on white, {on_dark:.2} on dark"
+        );
+        // The white cross must read on the red disc.
+        let cross = contrast(WHITE, mark);
+        assert!(cross >= 3.0, "the cross on the disc: {cross:.2}");
+    }
+}
+
+#[cfg(test)]
+mod tab_title_match_tests {
+    use super::tab_title_matches;
+
+    #[test]
+    fn an_empty_query_matches_every_title() {
+        assert!(tab_title_matches("aws-linux-mosh", ""));
+        assert!(tab_title_matches("aws-linux-mosh", "   "));
+    }
+
+    #[test]
+    fn matching_ignores_case_and_needs_every_word() {
+        assert!(tab_title_matches("mc: aws-linux-sftp", "SFTP"));
+        assert!(tab_title_matches("aws-linux-vnc-embedded", "vnc aws"));
+        assert!(!tab_title_matches("aws-linux-vnc-embedded", "vnc rdp"));
+    }
+
+    #[test]
+    fn a_title_without_the_text_does_not_match() {
+        assert!(!tab_title_matches("aws-linux-mosh", "k8s"));
     }
 }

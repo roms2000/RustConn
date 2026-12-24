@@ -87,7 +87,7 @@ pub fn start_rdp_with_password_dialog_observed(
     let (conn_name, username, domain) = {
         let state_ref = state.borrow();
         if let Some(conn) = state_ref.get_connection(connection_id) {
-            let global_variables = crate::state::resolve_global_variables(state_ref.settings());
+            let global_variables = super::protocols::connection_variables(&state_ref, conn);
             let raw_username = conn.username.clone().unwrap_or_default();
             let raw_domain = conn.domain.clone().unwrap_or_default();
             (
@@ -238,8 +238,9 @@ fn start_rdp_session_internal(
     let port = conn.port;
     let window_mode = conn.window_mode;
 
-    // Get global variables for substitution (secret values resolved from vault)
-    let global_variables = crate::state::resolve_global_variables(state_ref.settings());
+    // Variables for substitution: globals (secret values resolved from vault),
+    // then this connection's own variables, then its `@ask:` answers.
+    let global_variables = super::protocols::connection_variables(&state_ref, conn);
 
     // Helper function to substitute variables
     let substitute = |input: &str| -> String {
@@ -286,11 +287,7 @@ fn start_rdp_session_internal(
             let jump_port = jump_conn.port;
             // Resolve key path via inheritance (connection → group → parent group → root)
             let groups: Vec<rustconn_core::models::ConnectionGroup> = state_ref.list_groups_owned();
-            let identity_file = rustconn_core::connection::ssh_inheritance::resolve_ssh_key_path(
-                jump_conn, &groups,
-            )
-            .and_then(|p| rustconn_core::resolve_key_path(&p))
-            .map(|p| p.to_string_lossy().to_string());
+            let identity_file = super::protocols_ssh::tunnel_identity_file(jump_conn, &groups);
 
             let jump_password = state_ref
                 .get_cached_credentials(jump_id)
@@ -322,34 +319,23 @@ fn start_rdp_session_internal(
             let conn_for_history = conn.clone();
             drop(state_ref);
 
-            match rustconn_core::ssh_tunnel::create_tunnel(&params) {
-                Ok(mut tunnel) => {
+            // Raised off the GTK thread: the wait and the probe sleep, and one
+            // such connection froze the window for 32 s during "Connect All".
+            // The session starts from the callback.
+            let state = state.clone();
+            let notebook = notebook.clone();
+            let split_view = split_view.clone();
+            let sidebar = sidebar.clone();
+            let password = zeroize::Zeroizing::new(password.to_string());
+            let domain = domain.to_string();
+            super::protocols::raise_checked_tunnel_async(params, move |result| match result {
+                Ok(tunnel) => {
                     let local_port = tunnel.local_port();
                     tracing::info!(
                         %connection_id,
                         local_port,
                         "SSH tunnel established for RDP connection"
                     );
-                    // Wait for tunnel to accept connections
-                    if let Err(e) = rustconn_core::ssh_tunnel::wait_for_tunnel_ready(
-                        &mut tunnel,
-                        40,
-                        std::time::Duration::from_millis(250),
-                    ) {
-                        tracing::error!(%e, "SSH tunnel not ready for RDP");
-                        sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                        return;
-                    }
-
-                    // Verify remote RDP port is reachable through the tunnel
-                    if let Err(e) = rustconn_core::ssh_tunnel::probe_tunnel_remote(
-                        &mut tunnel,
-                        std::time::Duration::from_secs(5),
-                    ) {
-                        tracing::error!(%e, "Remote RDP port unreachable through SSH tunnel");
-                        sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                        return;
-                    }
 
                     // Record connection start in history
                     let history_entry_id = if let Ok(mut state_mut) = state.try_borrow_mut() {
@@ -361,52 +347,57 @@ fn start_rdp_session_internal(
                     // Dispatch to embedded or external
                     if rdp_config.client_mode == RdpClientMode::Embedded {
                         start_embedded_rdp_session(
-                            state,
-                            notebook,
-                            split_view,
-                            sidebar,
+                            &state,
+                            &notebook,
+                            &split_view,
+                            &sidebar,
                             connection_id,
                             &conn_name,
                             "127.0.0.1",
                             local_port,
                             &username,
-                            password,
-                            domain,
+                            &password,
+                            &domain,
                             window_mode,
                             &rdp_config,
                             history_entry_id,
                             Some(tunnel),
-                            observer.clone(),
+                            observer,
                         );
                     } else {
                         start_external_rdp_session(
-                            state,
-                            notebook,
-                            split_view,
-                            sidebar,
+                            &state,
+                            &notebook,
+                            &split_view,
+                            &sidebar,
                             connection_id,
                             &conn_name,
                             "127.0.0.1",
                             local_port,
                             &username,
-                            password,
-                            domain,
+                            &password,
+                            &domain,
                             &rdp_config,
                             history_entry_id,
                             Some(tunnel),
                         );
                     }
-                    return;
                 }
                 Err(e) => {
-                    tracing::error!(%connection_id, %e, "Failed to create SSH tunnel for RDP");
-                    crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
-                        "SSH tunnel failed: {}",
-                        &[&e.to_string()],
-                    ));
-                    return;
+                    tracing::error!(%connection_id, %e, "SSH tunnel for RDP failed");
+                    sidebar.update_connection_status(&connection_id.to_string(), "failed");
+                    super::session_start::report_connection_failure(
+                        &state,
+                        &notebook,
+                        connection_id,
+                        Some(&crate::i18n::i18n_f(
+                            "SSH tunnel failed: {}",
+                            &[&e.to_string()],
+                        )),
+                    );
                 }
-            }
+            });
+            return;
         }
         tracing::warn!(%connection_id, %jump_id, "Jump host connection not found");
         (host.clone(), port, None)
@@ -670,7 +661,23 @@ fn start_embedded_rdp_session(
     let state_for_callback = state.clone();
     let was_ever_connected = Rc::new(std::cell::Cell::new(false));
     let was_connected_clone = was_ever_connected.clone();
+    // A first attempt that fails gets a failure tab (issue #520). The widget
+    // reports the Error state first and the message right after it, which may
+    // instead ask for a password; the tab waits for both, in an idle callback.
+    let failed_before_connect = Rc::new(std::cell::Cell::new(false));
+    let failure_reason: Rc<RefCell<Option<String>>> = Rc::default();
+    let asks_again = Rc::new(std::cell::Cell::new(false));
+    let failed_before_connect_state = Rc::clone(&failed_before_connect);
+    let failure_reason_state = Rc::clone(&failure_reason);
+    let asks_again_state = Rc::clone(&asks_again);
     embedded_widget.connect_state_changed(move |rdp_state| match rdp_state {
+        crate::embedded_rdp::RdpConnectionState::Disconnected
+        | crate::embedded_rdp::RdpConnectionState::Error
+            if crate::shutdown::ignores_session_ends() =>
+        {
+            notebook_for_state.stop_recording(session_id);
+            record_session_end(&notebook_for_state, &state_for_callback, session_id);
+        }
         crate::embedded_rdp::RdpConnectionState::Disconnected => {
             notebook_for_state.stop_recording(session_id);
             if was_connected_clone.get() {
@@ -714,19 +721,27 @@ fn start_embedded_rdp_session(
                 // them.
                 crate::state::forget_cached_credentials(&state_for_callback, connection_id);
                 notebook_for_state.close_tab(session_id);
-                // Note: specific error toast is shown by connect_error callback.
-                // Only show generic fallback if on_error was not triggered.
+                failed_before_connect_state.set(true);
+                let state = state_for_callback.clone();
+                let notebook = notebook_for_state.clone();
+                let reason = Rc::clone(&failure_reason_state);
+                let asks_again = Rc::clone(&asks_again_state);
+                glib::idle_add_local_once(move || {
+                    if asks_again.get() {
+                        return;
+                    }
+                    let reason = reason.borrow_mut().take();
+                    super::session_start::report_connection_failure(
+                        &state,
+                        &notebook,
+                        connection_id,
+                        reason.as_deref(),
+                    );
+                });
             }
             sidebar_for_state.update_connection_status(&connection_id.to_string(), "failed");
         }
         crate::embedded_rdp::RdpConnectionState::Connecting => {}
-    });
-
-    // Mirror the View Only toggle onto the tab (eye marker) for as long as it
-    // lasts. Not written to the connection, so it is dropped on the next start.
-    let notebook_for_view_only = notebook.clone();
-    embedded_widget.connect_view_only_changed(move |view_only| {
-        notebook_for_view_only.set_view_only_marker(session_id, view_only);
     });
 
     // Connect error callback — shows specific error message as toast
@@ -736,11 +751,24 @@ fn start_embedded_rdp_session(
     let sidebar_for_error = sidebar.clone();
     let was_connected_for_error = was_ever_connected.clone();
     embedded_widget.connect_error(move |error_msg| {
+        // The quit ended the session (its tunnel went first): no tab mark, no
+        // toast, no password prompt and no failure in history.
+        if crate::shutdown::ignores_session_ends() {
+            record_session_end(&notebook_for_error, &state_for_error, session_id);
+            return;
+        }
+        // A session that had connected is over. The Error state handler does
+        // not mark it, and FreeRDP's thread reports an error through this
+        // callback alone, so every route of IronRDP and FreeRDP is marked here.
+        if was_connected_for_error.get() {
+            notebook_for_error.mark_tab_disconnected(session_id);
+        }
         // The server requires NLA and this attempt had no password (password
         // source "None" tries without one first): ask for it rather than fail.
         // Deferred to idle so the dialog is not opened from inside the
         // widget's own error dispatch.
         if crate::embedded_rdp::is_credentials_required_message(error_msg) {
+            asks_again.set(true);
             let state = state_for_error.clone();
             let notebook = notebook_for_error.clone();
             let split_view = split_view_for_error.clone();
@@ -770,8 +798,19 @@ fn start_embedded_rdp_session(
             .widget()
             .ancestor(gtk4::Window::static_type())
             .and_then(|w| w.downcast::<gtk4::Window>().ok());
-        if let Some(ref window) = window {
+        // A refused password on a first attempt asks for it again (below);
+        // the toast says why, and no failure tab is needed.
+        let asks_for_password = crate::embedded_rdp::is_invalid_credentials_message(error_msg)
+            && !was_connected_for_error.get()
+            && window.is_some();
+        if failed_before_connect.get() && !asks_for_password {
+            // The failure tab the Error state scheduled shows it.
+            *failure_reason.borrow_mut() = Some(error_msg.to_owned());
+        } else if let Some(ref window) = window {
             crate::toast::show_toast_on_window(window, error_msg, crate::toast::ToastType::Error);
+        }
+        if asks_for_password {
+            asks_again.set(true);
         }
         // The server refused the user name or password. Drop the cached copy,
         // which a session that once connected keeps, and ask for the password
@@ -969,6 +1008,7 @@ fn start_embedded_rdp_session(
     // This ensures we get the actual widget size for RDP resolution
     let widget_for_connect = embedded_widget.clone();
     let sidebar_for_connect = sidebar.clone();
+    let notebook_for_connect = notebook.clone();
     let conn_name_owned = conn_name.to_string();
 
     // A connection can opt out of the floating toolbar entirely (issue #260).
@@ -1019,6 +1059,8 @@ fn start_embedded_rdp_session(
         if let Err(e) = widget_for_connect.connect(&final_config) {
             tracing::error!(%e, connection = %conn_name_owned, "RDP connection failed");
             sidebar_for_connect.update_connection_status(&connection_id.to_string(), "failed");
+            // The tab stays: mark it failed, as every ended session is.
+            notebook_for_connect.mark_tab_disconnected(session_id);
         } else {
             sidebar_for_connect.update_connection_status(&connection_id.to_string(), "connecting");
         }
@@ -1155,6 +1197,7 @@ fn spawn_external_rdp_attempt(
     // Early-failure callback: report the error and record the failed attempt.
     let on_early_failure = {
         let state = state.clone();
+        let notebook = notebook.clone();
         let conn_name = conn_name.clone();
         move |error: String| {
             tracing::error!(%error, connection = %conn_name, "RDP session failed shortly after start");
@@ -1162,7 +1205,12 @@ fn spawn_external_rdp_attempt(
             // launch may have been refused, so the retry reads the vault again
             // (issue #351).
             crate::state::forget_cached_credentials(&state, connection_id);
-            crate::toast::show_error_toast_on_active_window(&error);
+            super::session_start::report_connection_failure(
+                &state,
+                &notebook,
+                connection_id,
+                Some(&error),
+            );
             if let Some(entry_id) = history_entry_id
                 && let Ok(mut state_mut) = state.try_borrow_mut()
             {
@@ -1264,7 +1312,12 @@ fn spawn_external_rdp_attempt(
             }
             other => other.to_string(),
         };
-        crate::toast::show_error_toast_on_active_window(&message);
+        super::session_start::report_connection_failure(
+            &state,
+            &notebook,
+            connection_id,
+            Some(&message),
+        );
         if let Some(entry_id) = history_entry_id
             && let Ok(mut state_mut) = state.try_borrow_mut()
         {
@@ -1496,7 +1549,6 @@ fn start_vnc_session_internal(
     observer: Option<super::types::SessionStartObserver>,
 ) {
     use rustconn_core::models::{VncClientMode, WindowMode};
-    use rustconn_core::variables::{VariableManager, VariableScope};
 
     let state_ref = state.borrow();
 
@@ -1508,20 +1560,25 @@ fn start_vnc_session_internal(
     let port = conn.port;
     let window_mode = conn.window_mode;
 
-    // Get global variables for substitution (secret values resolved from vault)
-    let global_variables = crate::state::resolve_global_variables(state_ref.settings());
+    // Variables for substitution: globals (secret values resolved from vault),
+    // then this connection's own variables, then its `@ask:` answers.
+    let global_variables = super::protocols::connection_variables(&state_ref, conn);
 
-    // Apply variable substitution to host
-    let host = if conn.host.contains("${") {
-        let mut manager = VariableManager::new();
-        for var in &global_variables {
-            manager.set_global(var.clone());
-        }
-        manager
-            .substitute_for_command(&conn.host, VariableScope::Global)
-            .unwrap_or_else(|_| conn.host.clone())
-    } else {
-        conn.host.clone()
+    // Apply variable substitution to host. An external viewer takes it in a
+    // `host:display` argument of its own, which TigerVNC reads as an option
+    // (`-via=…`) when it starts with a dash, so such a host is refused.
+    let Some((host, _)) =
+        super::protocols::resolve_connection_target(&conn.host, None, &global_variables)
+    else {
+        drop(state_ref);
+        sidebar.update_connection_status(&connection_id.to_string(), "failed");
+        super::session_start::report_connection_failure(
+            state,
+            notebook,
+            connection_id,
+            Some(&super::protocols::dash_refusal_message()),
+        );
+        return;
     };
     // Issue #241: an mDNS `.local` name the sandbox cannot resolve is replaced by
     // the address the Flatpak host resolves it to. No-op outside Flatpak.
@@ -1559,11 +1616,7 @@ fn start_vnc_session_internal(
             let jump_port = jump_conn.port;
             // Resolve key path via inheritance (connection → group → parent group → root)
             let groups: Vec<rustconn_core::models::ConnectionGroup> = state_ref.list_groups_owned();
-            let identity_file = rustconn_core::connection::ssh_inheritance::resolve_ssh_key_path(
-                jump_conn, &groups,
-            )
-            .and_then(|p| rustconn_core::resolve_key_path(&p))
-            .map(|p| p.to_string_lossy().to_string());
+            let identity_file = super::protocols_ssh::tunnel_identity_file(jump_conn, &groups);
 
             let jump_password = state_ref
                 .get_cached_credentials(jump_id)
@@ -1593,52 +1646,193 @@ fn start_vnc_session_internal(
 
             drop(state_ref);
 
-            match rustconn_core::ssh_tunnel::create_tunnel(&params) {
-                Ok(mut tunnel) => {
+            // Raised off the GTK thread, with no connection through it before
+            // the viewer's (see `raise_vnc_tunnel_async`); the session starts
+            // from the callback.
+            let state = state.clone();
+            let notebook = notebook.clone();
+            let split_view = split_view.clone();
+            let sidebar = sidebar.clone();
+            let password = zeroize::Zeroizing::new(password.to_string());
+            super::protocols::raise_vnc_tunnel_async(params, move |result| match result {
+                Ok(tunnel) => {
                     let local_port = tunnel.local_port();
                     tracing::info!(
                         %connection_id,
                         local_port,
                         "SSH tunnel established for VNC connection"
                     );
-                    // Wait for tunnel to accept connections
-                    if let Err(e) = rustconn_core::ssh_tunnel::wait_for_tunnel_ready(
-                        &mut tunnel,
-                        40,
-                        std::time::Duration::from_millis(250),
-                    ) {
-                        tracing::error!(%e, "SSH tunnel not ready for VNC");
-                        sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                        return;
-                    }
-
-                    // Verify remote VNC port is reachable through the tunnel
-                    if let Err(e) = rustconn_core::ssh_tunnel::probe_tunnel_remote(
-                        &mut tunnel,
-                        std::time::Duration::from_secs(5),
-                    ) {
-                        tracing::error!(%e, "Remote VNC port unreachable through SSH tunnel");
-                        sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                        return;
-                    }
-
-                    ("127.0.0.1".to_string(), local_port, Some(tunnel))
+                    finish_vnc_session(
+                        &state,
+                        &notebook,
+                        &split_view,
+                        &sidebar,
+                        connection_id,
+                        &password,
+                        VncLaunch {
+                            conn_name,
+                            vnc_config,
+                            window_mode,
+                            effective_host: "127.0.0.1".to_string(),
+                            effective_port: local_port,
+                            ssh_tunnel: Some(tunnel),
+                            observer,
+                        },
+                    );
                 }
                 Err(e) => {
-                    tracing::error!(%e, "Failed to create SSH tunnel for VNC");
+                    tracing::error!(%connection_id, %e, "SSH tunnel for VNC failed");
                     sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                    return;
+                    super::session_start::report_connection_failure(
+                        &state,
+                        &notebook,
+                        connection_id,
+                        Some(&crate::i18n::i18n_f(
+                            "SSH tunnel failed: {}",
+                            &[&e.to_string()],
+                        )),
+                    );
                 }
-            }
-        } else {
-            tracing::warn!(%jump_id, "Jump host connection not found for VNC");
-            drop(state_ref);
-            (host, port, None)
+            });
+            return;
         }
+        tracing::warn!(%jump_id, "Jump host connection not found for VNC");
+        drop(state_ref);
+        (host, port, None)
     } else {
         drop(state_ref);
         (host, port, None)
     };
+
+    finish_vnc_session(
+        state,
+        notebook,
+        split_view,
+        sidebar,
+        connection_id,
+        password,
+        VncLaunch {
+            conn_name,
+            vnc_config,
+            window_mode,
+            effective_host,
+            effective_port,
+            ssh_tunnel,
+            observer,
+        },
+    );
+}
+
+/// What a VNC session needs once the address it connects to is final, which is
+/// the tunnel's local port when a bastion is in use.
+struct VncLaunch {
+    conn_name: String,
+    vnc_config: rustconn_core::models::VncConfig,
+    window_mode: rustconn_core::models::WindowMode,
+    effective_host: String,
+    effective_port: u16,
+    ssh_tunnel: Option<rustconn_core::ssh_tunnel::SshTunnel>,
+    observer: Option<super::types::SessionStartObserver>,
+}
+
+/// Keeps the sidebar row, the tab and the history in step with a VNC session.
+///
+/// The one state handler for every embedded VNC launch. There were two copies,
+/// one per launch path, and the one in `protocols.rs` never handled
+/// `SessionState::Error`: a VNC attempt refused before it connected (wrong
+/// password, unreachable host) left the sidebar row on "connecting" for good,
+/// because no disconnect follows an attempt that never opened a session.
+///
+/// - An error before the first connect marks the row failed and forgets the
+///   cached password, so a retry reads the vault again (issue #351, same rule
+///   as RDP).
+/// - An error after a connect ends the session the way a disconnect does,
+///   counted as a failure.
+pub(super) fn wire_vnc_session_state(
+    vnc_widget: &crate::session::VncSessionWidget,
+    state: &SharedAppState,
+    notebook: &SharedNotebook,
+    sidebar: &SharedSidebar,
+    session_id: Uuid,
+    connection_id: Uuid,
+) {
+    use crate::session::SessionState;
+
+    let notebook = notebook.clone();
+    let sidebar = sidebar.clone();
+    let state = state.clone();
+    let was_ever_connected = std::cell::Cell::new(false);
+    vnc_widget.connect_state_changed(move |vnc_state| {
+        // The quit ended the session (its tunnel went first): close the history
+        // entry, leave the tab, the sidebar row and the cached password alone.
+        if matches!(
+            vnc_state,
+            SessionState::Error(_) | SessionState::Disconnected
+        ) && crate::shutdown::ignores_session_ends()
+        {
+            notebook.stop_recording(session_id);
+            record_session_end(&notebook, &state, session_id);
+            return;
+        }
+        let id = connection_id.to_string();
+        let ended_failed = match vnc_state {
+            SessionState::Connected => {
+                was_ever_connected.set(true);
+                notebook.mark_tab_connected(session_id);
+                sidebar.increment_session_count(&id, session_id);
+                return;
+            }
+            SessionState::Error(_) if !was_ever_connected.get() => {
+                crate::state::forget_cached_credentials(&state, connection_id);
+                sidebar.update_connection_status(&id, "failed");
+                // The tab stays and shows the error: a failed session, marked
+                // as every ended one is, so it carries the offline mark and
+                // Ctrl+D closes it.
+                notebook.mark_tab_disconnected(session_id);
+                return;
+            }
+            SessionState::Error(_) => true,
+            SessionState::Disconnected => false,
+            _ => return,
+        };
+        notebook.stop_recording(session_id);
+        notebook.mark_tab_disconnected(session_id);
+        sidebar.decrement_session_count(&id, session_id, ended_failed);
+        record_session_end(&notebook, &state, session_id);
+    });
+}
+
+/// Closes the history entry of an embedded session: its end time and duration.
+fn record_session_end(notebook: &SharedNotebook, state: &SharedAppState, session_id: Uuid) {
+    if let Some(info) = notebook.get_session_info(session_id)
+        && let Some(entry_id) = info.history_entry_id
+        && let Ok(mut state_mut) = state.try_borrow_mut()
+    {
+        state_mut.record_connection_end(entry_id);
+    }
+}
+
+/// Opens the VNC session (external viewer or notebook tab) for `launch`.
+fn finish_vnc_session(
+    state: &SharedAppState,
+    notebook: &SharedNotebook,
+    split_view: &SharedSplitView,
+    sidebar: &SharedSidebar,
+    connection_id: Uuid,
+    password: &str,
+    launch: VncLaunch,
+) {
+    use rustconn_core::models::WindowMode;
+
+    let VncLaunch {
+        conn_name,
+        vnc_config,
+        window_mode,
+        effective_host,
+        effective_port,
+        ssh_tunnel,
+        observer,
+    } = launch;
 
     // Clone connection for history recording
     let conn_for_history = if let Ok(s) = state.try_borrow() {
@@ -1659,9 +1853,14 @@ fn start_vnc_session_internal(
             rustconn_core::protocol::resolve_vnc_viewer(vnc_config.vnc_viewer_override.as_deref())
         else {
             tracing::error!(connection = %conn_name, "No external VNC viewer installed");
-            crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n(
-                "No VNC viewer found. Install TigerVNC or Remmina.",
-            ));
+            super::session_start::report_connection_failure(
+                state,
+                notebook,
+                connection_id,
+                Some(&crate::i18n::i18n(
+                    "No VNC viewer found. Install TigerVNC or Remmina.",
+                )),
+            );
             sidebar.update_connection_status(&connection_id.to_string(), "failed");
             return;
         };
@@ -1713,52 +1912,25 @@ fn start_vnc_session_internal(
     }
 
     // Store SSH tunnel so it stays alive for the duration of the session
+    let transport = if ssh_tunnel.is_some() {
+        rustconn_core::vnc_client::VncTransport::SshTunnel
+    } else {
+        rustconn_core::vnc_client::VncTransport::Direct
+    };
     if let Some(tunnel) = ssh_tunnel {
         notebook.store_ssh_tunnel(session_id, tunnel);
     }
 
     // Get the VNC widget and initiate connection with config
     if let Some(vnc_widget) = notebook.get_vnc_widget(session_id) {
-        // Connect state change callback
-        let notebook_for_state = notebook.clone();
-        let sidebar_for_state = sidebar.clone();
-        let state_for_callback = state.clone();
-        let was_ever_connected = std::cell::Cell::new(false);
-        vnc_widget.connect_state_changed(move |vnc_state| {
-            if matches!(vnc_state, crate::session::SessionState::Error(_))
-                && !was_ever_connected.get()
-            {
-                // Same rule as RDP: an attempt that never reached a session may
-                // have been refused, so the retry reads the vault again
-                // instead of the cached password (issue #351).
-                crate::state::forget_cached_credentials(&state_for_callback, connection_id);
-                // No session ever opened, so no disconnect will clear the
-                // sidebar's "connecting" status: mark the attempt failed here.
-                sidebar_for_state.update_connection_status(&connection_id.to_string(), "failed");
-            }
-            if vnc_state == crate::session::SessionState::Connected {
-                was_ever_connected.set(true);
-            }
-            if vnc_state == crate::session::SessionState::Disconnected {
-                notebook_for_state.stop_recording(session_id);
-                notebook_for_state.mark_tab_disconnected(session_id);
-                sidebar_for_state.decrement_session_count(
-                    &connection_id.to_string(),
-                    session_id,
-                    false,
-                );
-                // Record connection end in history
-                if let Some(info) = notebook_for_state.get_session_info(session_id)
-                    && let Some(entry_id) = info.history_entry_id
-                    && let Ok(mut state_mut) = state_for_callback.try_borrow_mut()
-                {
-                    state_mut.record_connection_end(entry_id);
-                }
-            } else if vnc_state == crate::session::SessionState::Connected {
-                notebook_for_state.mark_tab_connected(session_id);
-                sidebar_for_state.increment_session_count(&connection_id.to_string(), session_id);
-            }
-        });
+        wire_vnc_session_state(
+            &vnc_widget,
+            state,
+            notebook,
+            sidebar,
+            session_id,
+            connection_id,
+        );
 
         // Connect reconnect callback
         let widget_for_reconnect = vnc_widget.clone();
@@ -1768,23 +1940,18 @@ fn start_vnc_session_internal(
             }
         });
 
-        // Mirror the View Only toggle onto the tab (eye marker) for as long as it
-        // lasts. Not written to the connection, so it is dropped on the next
-        // start — the same way the toolbar toggle itself is.
-        let notebook_for_view_only = notebook.clone();
-        vnc_widget.connect_view_only_changed(move |view_only| {
-            notebook_for_view_only.set_view_only_marker(session_id, view_only);
-        });
-
         // Initiate connection with VNC config
         if let Err(e) = vnc_widget.connect_with_config(
             &effective_host,
             effective_port,
             Some(password),
             &vnc_config,
+            transport,
         ) {
             tracing::error!(%e, connection = %conn_name, "Failed to connect VNC session");
             sidebar.update_connection_status(&connection_id.to_string(), "failed");
+            // The tab stays: mark it failed, as every ended session is.
+            notebook.mark_tab_disconnected(session_id);
         } else {
             sidebar.update_connection_status(&connection_id.to_string(), "connecting");
         }

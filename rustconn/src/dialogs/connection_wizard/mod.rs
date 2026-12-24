@@ -11,6 +11,7 @@
 mod auth_page;
 mod connection_page;
 mod protocol_page;
+mod proxmox_page;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -22,6 +23,8 @@ use connection_page::ConnectionPage;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use protocol_page::ProtocolPage;
+use proxmox_page::ProxmoxPage;
+pub use proxmox_page::{ProxmoxFolderRequest, source_error_text as proxmox_source_error_text};
 use rustconn_core::models::{
     Connection, ConnectionThemeOverride, ProtocolType, SshAuthMethod, ZeroTrustProvider,
 };
@@ -43,6 +46,10 @@ pub enum WizardResult {
     SaveAndConnect(Connection, Option<SecretString>),
     /// Open the full ConnectionDialog with pre-filled data
     OpenAdvanced(PartialConnection),
+    /// Create a dynamic folder that lists the guests of a Proxmox VE host
+    ProxmoxFolder(ProxmoxFolderRequest),
+    /// Open the application's Import Connections dialog (`win.import`)
+    Import,
 }
 
 /// Callback type for wizard completion.
@@ -76,6 +83,55 @@ const ZT_WIZARD_PROVIDERS: [rustconn_core::models::ZeroTrustProvider; 10] = {
     ]
 };
 
+/// Position of `provider` in the wizard's provider list, `None` when the
+/// wizard does not offer it (OCI Bastion).
+fn zt_wizard_index(provider: rustconn_core::models::ZeroTrustProvider) -> Option<u32> {
+    ZT_WIZARD_PROVIDERS
+        .iter()
+        .position(|p| *p == provider)
+        .and_then(|index| u32::try_from(index).ok())
+}
+
+/// The Font Awesome brands icon of a Zero Trust provider, for the Icon row of
+/// the Finish step. `None` for a provider Font Awesome has no mark for (and for
+/// the generic Custom Command), which leaves the row as it is.
+fn zt_provider_icon(provider: rustconn_core::models::ZeroTrustProvider) -> Option<&'static str> {
+    use rustconn_core::models::ZeroTrustProvider::{
+        AwsSsm, AzureBastion, AzureSsh, CloudflareAccess, GcpIap,
+    };
+    match provider {
+        AwsSsm => Some("fa-brands-aws-symbolic"),
+        GcpIap => Some("fa-brands-google-symbolic"),
+        // Font Awesome has no Azure mark; the Microsoft one stands for it, as
+        // on the New Connection card.
+        AzureBastion | AzureSsh => Some("fa-brands-microsoft-symbolic"),
+        CloudflareAccess => Some("fa-brands-cloudflare-symbolic"),
+        _ => None,
+    }
+}
+
+/// The group a new connection goes into by default, from the sidebar selection.
+///
+/// `selected` is the id of the selected sidebar item. A selected group gives
+/// that group; a selected connection gives its group if that group still
+/// exists; anything else, including no selection, gives the root (`None`).
+#[must_use]
+pub(crate) fn default_group(
+    selected: Option<Uuid>,
+    groups: &[rustconn_core::models::ConnectionGroup],
+    connections: &[Connection],
+) -> Option<Uuid> {
+    let selected = selected?;
+    if groups.iter().any(|g| g.id == selected) {
+        return Some(selected);
+    }
+    connections
+        .iter()
+        .find(|c| c.id == selected)
+        .and_then(|c| c.group_id)
+        .filter(|group| groups.iter().any(|g| g.id == *group))
+}
+
 /// Partial connection data collected across wizard steps.
 /// Used to transfer state between pages and to the full dialog.
 #[derive(Debug, Clone, Default)]
@@ -90,6 +146,8 @@ pub struct PartialConnection {
     pub auth_method: Option<SshAuthMethod>,
     pub key_path: Option<PathBuf>,
     pub jump_host_id: Option<Uuid>,
+    /// Destination group from the Group row; `None` is the root.
+    pub group_id: Option<Uuid>,
     pub theme_override: Option<ConnectionThemeOverride>,
     /// Emoji or icon name entered on the wizard's Authentication page, or
     /// inherited from the selected template.
@@ -101,6 +159,8 @@ pub struct PartialConnection {
     // Zero Trust
     pub zt_provider: Option<ZeroTrustProvider>,
     pub zt_command: Option<String>,
+    /// Custom Command: keep a local shell open after the command ends.
+    pub zt_keep_shell: bool,
     pub zt_field1: Option<String>,
     pub zt_field2: Option<String>,
     pub zt_field3: Option<String>,
@@ -164,6 +224,7 @@ impl PartialConnection {
             port,
             username,
             domain,
+            group_id: conn.group_id,
             theme_override,
             icon,
             ..Default::default()
@@ -203,6 +264,7 @@ impl PartialConnection {
                 match &cfg.provider_config {
                     rustconn_core::models::ZeroTrustProviderConfig::Generic(g) => {
                         partial.zt_command = Some(g.command_template.clone());
+                        partial.zt_keep_shell = g.keep_shell_open;
                     }
                     rustconn_core::models::ZeroTrustProviderConfig::AwsSsm(c) => {
                         partial.zt_field1 = Some(c.target.clone());
@@ -413,6 +475,7 @@ impl PartialConnection {
                     self.zt_field1.as_deref(),
                     self.zt_field2.as_deref(),
                     self.zt_field3.as_deref(),
+                    self.zt_keep_shell,
                 );
                 let cfg = rustconn_core::models::ZeroTrustConfig {
                     provider,
@@ -426,6 +489,7 @@ impl PartialConnection {
         let mut conn = Connection::new(name, host, port, protocol_config);
         conn.username = self.username.clone();
         conn.domain = self.domain.clone();
+        conn.group_id = self.group_id;
         if let Some(ref theme) = self.theme_override {
             conn.theme_override = Some(theme.clone());
         }
@@ -481,10 +545,15 @@ impl PartialConnection {
         field1: Option<&str>,
         field2: Option<&str>,
         field3: Option<&str>,
+        keep_shell: bool,
     ) -> rustconn_core::models::ZeroTrustProviderConfig {
-        rustconn_core::models::ZeroTrustProviderConfig::from_wizard_fields(
+        let mut config = rustconn_core::models::ZeroTrustProviderConfig::from_wizard_fields(
             provider, command, field1, field2, field3,
-        )
+        );
+        if let rustconn_core::models::ZeroTrustProviderConfig::Generic(ref mut generic) = config {
+            generic.keep_shell_open = keep_shell;
+        }
+        config
     }
 }
 
@@ -496,6 +565,7 @@ pub struct ConnectionWizard {
     protocol_page: ProtocolPage,
     connection_page: ConnectionPage,
     auth_page: AuthPage,
+    proxmox_page: Rc<ProxmoxPage>,
     selected_protocol: Rc<RefCell<Option<ProtocolType>>>,
     /// The connection a duplicate starts from; its values are put back into the
     /// pages each time a page is configured (configuring resets them).
@@ -510,22 +580,47 @@ impl ConnectionWizard {
     pub fn new(state: SharedAppState) -> Rc<Self> {
         let dialog = adw::Dialog::builder()
             .title(i18n("New Connection"))
-            .content_width(600)
+            .content_width(720)
             .content_height(580)
+            // The breakpoints below make AdwDialog warn on every allocation
+            // unless the dialog itself has a minimum size; a request on the
+            // child does not count.
+            .width_request(360)
+            .height_request(400)
             .build();
 
         let nav_view = adw::NavigationView::new();
 
         // NavigationView as direct child — each NavigationPage gets its own
         // header bar with automatic back button (GNOME HIG)
-        // Set minimum size to avoid AdwDialog warnings
-        nav_view.set_width_request(360);
-        nav_view.set_height_request(400);
         dialog.set_child(Some(&nav_view));
 
-        let protocol_page = ProtocolPage::new();
+        let protocol_page = ProtocolPage::new(&dialog);
+        // Five groups per line, never four and one left alone: the FlowBox
+        // would flow by natural width, and a larger font (macOS) tipped it to
+        // four. Below 640sp the groups go three per line (3 + 2), below 480sp
+        // two per line; a later breakpoint wins where both match.
+        for (width, per_line) in [(640.0, 3u32), (480.0, 2u32)] {
+            let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                width,
+                adw::LengthUnit::Sp,
+            ));
+            breakpoint.add_setter(
+                &protocol_page.groups,
+                "min-children-per-line",
+                Some(&1u32.to_value()),
+            );
+            breakpoint.add_setter(
+                &protocol_page.groups,
+                "max-children-per-line",
+                Some(&per_line.to_value()),
+            );
+            dialog.add_breakpoint(breakpoint);
+        }
         let connection_page = ConnectionPage::new(state.clone());
         let auth_page = AuthPage::new();
+        let proxmox_page = ProxmoxPage::new();
 
         nav_view.push(&protocol_page.page);
 
@@ -538,6 +633,7 @@ impl ConnectionWizard {
             protocol_page,
             connection_page,
             auth_page,
+            proxmox_page,
             selected_protocol,
             duplicate_of: RefCell::new(None),
             state,
@@ -547,15 +643,17 @@ impl ConnectionWizard {
         Self::wire_callbacks(&wizard);
         wizard
     }
-
     /// Wire up all inter-page callbacks
     fn wire_callbacks(wizard: &Rc<Self>) {
         let w = wizard.clone();
         wizard
             .protocol_page
-            .connect_protocol_selected(move |protocol, is_custom_cmd| {
+            .connect_protocol_selected(move |protocol, is_custom_cmd, provider| {
                 *w.selected_protocol.borrow_mut() = Some(protocol);
                 w.connection_page.configure_for_protocol(protocol);
+                if let Some(provider) = provider {
+                    w.connection_page.select_zt_provider(provider);
+                }
                 if is_custom_cmd {
                     w.connection_page.set_custom_command_mode();
                 }
@@ -568,6 +666,17 @@ impl ConnectionWizard {
                 let host = w.connection_page.host();
                 let port = w.connection_page.port();
                 w.auth_page.configure_for_protocol(protocol, &host, port);
+                // The provider is read here, not when a card is picked: the
+                // form lets the user change it afterwards.
+                let provider_icon = (protocol == ProtocolType::ZeroTrust)
+                    .then(|| {
+                        ZT_WIZARD_PROVIDERS
+                            .get(w.connection_page.zt_provider_index() as usize)
+                            .copied()
+                            .and_then(zt_provider_icon)
+                    })
+                    .flatten();
+                w.auth_page.suggest_icon(provider_icon);
                 if let Some(ref partial) = *w.duplicate_of.borrow() {
                     w.auth_page.restore_partial(partial);
                 }
@@ -585,6 +694,21 @@ impl ConnectionWizard {
         wizard.auth_page.connect_save_and_connect(move || {
             let (conn, password) = w.build_connection();
             w.finish(WizardResult::SaveAndConnect(conn, password));
+        });
+
+        let w = wizard.clone();
+        wizard.protocol_page.connect_proxmox(move || {
+            w.nav_view.push(&w.proxmox_page.page);
+        });
+
+        let w = wizard.clone();
+        wizard.protocol_page.connect_import(move || {
+            w.finish(WizardResult::Import);
+        });
+
+        let w = wizard.clone();
+        wizard.proxmox_page.connect_create(move || {
+            w.finish(WizardResult::ProxmoxFolder(w.proxmox_page.request()));
         });
 
         let w = wizard.clone();
@@ -658,6 +782,7 @@ impl ConnectionWizard {
             }),
             key_path: self.auth_page.key_path(),
             jump_host_id: self.connection_page.selected_jump_host(),
+            group_id: self.connection_page.selected_group(),
             theme_override: self.auth_page.theme_override(),
             // What the user typed wins; otherwise inherit the selected
             // template's icon. This is the only place the fallback is decided,
@@ -681,6 +806,7 @@ impl ConnectionWizard {
             } else {
                 None
             },
+            zt_keep_shell: is_zt && self.connection_page.zt_keep_shell(),
             zt_field1: zt_fields.0,
             zt_field2: zt_fields.1,
             zt_field3: zt_fields.2,
@@ -849,6 +975,7 @@ impl ConnectionWizard {
                     partial.zt_field1.as_deref(),
                     partial.zt_field2.as_deref(),
                     partial.zt_field3.as_deref(),
+                    partial.zt_keep_shell,
                 );
                 let zt_cfg = rustconn_core::models::ZeroTrustConfig {
                     provider,
@@ -866,6 +993,7 @@ impl ConnectionWizard {
         let mut conn = Connection::new(name, host, port, protocol_config);
         conn.username = partial.username;
         conn.domain = partial.domain;
+        conn.group_id = partial.group_id;
         conn.theme_override = partial.theme_override;
         // A typed password is persisted to the configured vault by the caller.
         if stored_password.is_some() {
@@ -909,6 +1037,7 @@ impl ConnectionWizard {
             self.connection_page.domain_row.set_text(domain);
         }
         self.connection_page.restore_partial(partial);
+        self.connection_page.select_group(partial.group_id);
         self.auth_page.set_icon(partial.icon.as_deref());
         *self.duplicate_of.borrow_mut() = Some(partial.clone());
 
@@ -917,6 +1046,11 @@ impl ConnectionWizard {
 
         // Update dialog title to indicate duplication
         self.dialog.set_title(&i18n("Duplicate Connection"));
+    }
+
+    /// Pre-selects the Group row; the user can still change it.
+    pub fn set_group(&self, group: Option<Uuid>) {
+        self.connection_page.select_group(group);
     }
 
     /// Present the wizard dialog
@@ -934,6 +1068,41 @@ impl ConnectionWizard {
 mod tests {
     use super::*;
     use rustconn_core::models::ProtocolConfig;
+
+    #[test]
+    fn provider_cards_map_to_their_rows_in_the_provider_list() {
+        use rustconn_core::models::ZeroTrustProvider as P;
+        assert_eq!(zt_wizard_index(P::Generic), Some(0));
+        assert_eq!(zt_wizard_index(P::AwsSsm), Some(1));
+        assert_eq!(zt_wizard_index(P::GcpIap), Some(2));
+        assert_eq!(zt_wizard_index(P::AzureBastion), Some(3));
+        assert_eq!(zt_wizard_index(P::AzureSsh), Some(4));
+        // OCI Bastion is not in the wizard's list.
+        assert_eq!(zt_wizard_index(P::OciBastion), None);
+    }
+
+    #[test]
+    fn provider_icons_are_bundled_brands_and_only_for_providers_with_a_mark() {
+        use rustconn_core::models::ZeroTrustProvider as P;
+        for p in ZT_WIZARD_PROVIDERS {
+            let Some(icon) = zt_provider_icon(p) else {
+                continue;
+            };
+            assert!(
+                crate::fontawesome::icons()
+                    .iter()
+                    .any(|i| i.icon_name() == icon),
+                "{icon} is not bundled"
+            );
+        }
+        assert_eq!(zt_provider_icon(P::AwsSsm), Some("fa-brands-aws-symbolic"));
+        assert_eq!(
+            zt_provider_icon(P::AzureSsh),
+            zt_provider_icon(P::AzureBastion)
+        );
+        assert_eq!(zt_provider_icon(P::Generic), None);
+        assert_eq!(zt_provider_icon(P::Teleport), None);
+    }
 
     #[test]
     fn spice_socket_replaces_host_requirement() {
@@ -988,5 +1157,64 @@ mod tests {
             panic!("expected a SPICE config");
         };
         assert_eq!(cfg.unix_socket_path, None);
+    }
+
+    fn group_and_member() -> (rustconn_core::models::ConnectionGroup, Connection) {
+        let group = rustconn_core::models::ConnectionGroup::new("Prod".into());
+        let mut conn = Connection::new_ssh("web".into(), "web.example".into(), 22);
+        conn.group_id = Some(group.id);
+        (group, conn)
+    }
+
+    #[test]
+    fn default_group_is_root_without_a_selection() {
+        let (group, conn) = group_and_member();
+        assert_eq!(default_group(None, &[group], &[conn]), None);
+    }
+
+    #[test]
+    fn default_group_is_the_selected_group() {
+        let (group, conn) = group_and_member();
+        let id = group.id;
+        assert_eq!(default_group(Some(id), &[group], &[conn]), Some(id));
+    }
+
+    #[test]
+    fn default_group_is_the_selected_connections_group() {
+        let (group, conn) = group_and_member();
+        let (group_id, conn_id) = (group.id, conn.id);
+        assert_eq!(
+            default_group(Some(conn_id), &[group], &[conn]),
+            Some(group_id)
+        );
+    }
+
+    #[test]
+    fn default_group_is_root_for_a_root_connection() {
+        let (group, mut conn) = group_and_member();
+        conn.group_id = None;
+        let conn_id = conn.id;
+        assert_eq!(default_group(Some(conn_id), &[group], &[conn]), None);
+    }
+
+    #[test]
+    fn default_group_is_root_when_the_connections_group_is_gone() {
+        let (_, conn) = group_and_member();
+        let conn_id = conn.id;
+        assert_eq!(default_group(Some(conn_id), &[], &[conn]), None);
+    }
+
+    #[test]
+    fn default_group_is_root_for_an_unknown_selection() {
+        let (group, conn) = group_and_member();
+        assert_eq!(default_group(Some(Uuid::new_v4()), &[group], &[conn]), None);
+    }
+
+    #[test]
+    fn group_survives_the_advanced_hand_off_and_duplicate() {
+        let (group, conn) = group_and_member();
+        let partial = PartialConnection::from_connection(&conn);
+        assert_eq!(partial.group_id, Some(group.id));
+        assert_eq!(partial.to_connection().group_id, Some(group.id));
     }
 }

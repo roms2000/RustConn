@@ -22,7 +22,7 @@ It brings SSH, RDP, VNC, SPICE, MOSH, Telnet, WinRM, Serial, Kubernetes, Zero Tr
 Runs on Linux (GTK4/libadwaita), macOS, FreeBSD, and Windows via WSLg.
 
 <p align="center">
-  <a href="https://youtu.be/mml9Pkntzoc"><img src="https://img.youtube.com/vi/mml9Pkntzoc/hqdefault.jpg" alt="RustConn 0.25.0 demo video on YouTube" width="640"></a>
+  <a href="https://youtu.be/2Py0wdKPTrQ"><img src="https://img.youtube.com/vi/2Py0wdKPTrQ/hqdefault.jpg" alt="RustConn demo video on YouTube (recorded with 0.29)" width="640"></a>
 </p>
 
 ## Screenshots
@@ -43,11 +43,11 @@ The screenshots show a live demo lab: Windows Server over RDP and WinRM, Linux o
 | Category | Details |
 |----------|---------|
 | **File Transfer** | SFTP in the system file manager (sftp:// URI, D-Bus portal) or in Midnight Commander inside a tab; drag and drop files onto sessions |
-| **Organization** | Nested groups (duplicate or move a whole folder), tags, templates, custom icons (emoji/GTK), saved searches, a Trash that keeps deleted items until you empty it, connection history & statistics |
+| **Organization** | Nested groups (duplicate or move a whole folder), dynamic folders (from a script, or the VMs and containers of a Proxmox VE cluster), tags, templates (including built-in Custom Command templates), custom icons (emoji/GTK), saved searches, a Trash that keeps deleted items until you empty it, connection history & statistics |
 | **Monitoring** | Remote host metrics bar (CPU, RAM, disk, network, load, system info) — agentless, per-connection toggle |
-| **Import** | Asbru-CM, Remmina, SSH config, Ansible inventory, Royal TS, MobaXterm, SecureCRT, PuTTY/KiTTY (.reg), mRemoteNG (confCons.xml), Remote Desktop Manager, RDP files (.rdp), virt-viewer (.vv), libvirt (XML + daemon), CSV, native (.rcn) |
+| **Import** | Asbru-CM, Remmina, SSH config, Ansible inventory, Royal TS, MobaXterm, SecureCRT (directory import with `rustconn-cli`), PuTTY/KiTTY (.reg), mRemoteNG (confCons.xml), Remote Desktop Manager, RDP files (.rdp), virt-viewer (.vv), libvirt (XML + daemon), CSV, native (.rcn) |
 | **Export** | Asbru-CM, Remmina, SSH config, Ansible inventory, Royal TS, MobaXterm, SecureCRT, CSV, RDP files (.rdp), native (.rcn) — passwords are never exported |
-| **Security** | KeePassXC (KDBX), libsecret, macOS Keychain, Bitwarden CLI, 1Password CLI, Passbolt CLI, Pass (passwordstore.org), Proton Pass CLI, script credentials; encrypted-file fallback with no keyring required (machine-bound or a portable file for use across machines); hardware-token SSH auth (FIDO2 security keys, PKCS#11 / YubiKey / smart cards); FIDO2 passkey redirection for RDP sessions |
+| **Security** | KeePassXC (KDBX), libsecret, macOS Keychain, Bitwarden CLI, 1Password CLI, Passbolt CLI, Pass (passwordstore.org), Proton Pass CLI, script credentials; several backends at once (per connection or group) and existing vault entries as password source; encrypted-file fallback with no keyring required (machine-bound or a portable file for use across machines); hardware-token SSH auth (FIDO2 security keys, PKCS#11 / YubiKey / smart cards); FIDO2 passkey redirection for RDP sessions (external FreeRDP 3 only) |
 | **Terminal** | Split view that mixes terminals with embedded RDP sessions (split a whole set of tabs in one step), command snippets, text highlighting rules, session recording, custom terminal themes, tab overview, tab pinning, OSC 133 shell integration (prompt navigation + failed-command marker) |
 | **Sharing & Tools** | Read-only session sharing (local link, LAN, or WebTransport in a browser / another RustConn), read-only TFTP server for network gear, remote file editor over SFTP, and script recording from the terminal menu |
 | **Session Windows** | Move any session (SSH, Telnet, Serial, Kubernetes, MOSH, Zero Trust, embedded RDP/VNC/Web) to its own window and back with `Ctrl+Shift+M` — per-monitor fullscreen, never reconnects |
@@ -62,16 +62,17 @@ The screenshots show a live demo lab: Windows Server over RDP and WinRM, Linux o
 
 | Protocol | Client | Type |
 |----------|--------|------|
-| SSH | VTE terminal (port forwarding: -L/-R/-D) | Embedded |
-| RDP | IronRDP / FreeRDP fallback (bundled in Flatpak) | Embedded + external |
+| SSH | OpenSSH `ssh` via VTE (port forwarding: -L/-R/-D) | External |
+| SFTP | System file manager (sftp:// URI) or Midnight Commander in a tab | External (`mc` bundled in Flatpak and Snap) |
+| RDP | IronRDP / FreeRDP fallback (bundled in Flatpak and Snap) | Embedded + external |
 | VNC | vnc-rs / vncviewer fallback | Embedded + external |
 | SPICE | remote-viewer / virt-viewer | External |
-| Telnet | VTE terminal | Embedded |
+| Telnet | telnet via VTE | External (bundled in Flatpak and Snap) |
 | WinRM | [evil-winrm](docs/USER_GUIDE.md#winrm-windows-powershell) via VTE | External |
-| Serial | picocom via VTE | External (bundled in Flatpak) |
+| Serial | picocom via VTE | External (bundled in Flatpak and Snap) |
 | Kubernetes | kubectl exec via VTE | External |
 | MOSH | mosh via VTE | External |
-| Zero Trust | AWS SSM, GCP IAP, Azure Bastion, Azure SSH (AAD), OCI, Cloudflare, Teleport, Tailscale, Boundary, Hoop.dev | External |
+| Zero Trust | AWS SSM, GCP IAP, Azure Bastion, Azure SSH (AAD), OCI, Cloudflare, Teleport, Tailscale, Boundary, Hoop.dev, or a custom command | External |
 | Web | Embedded WebKitGTK 6.0 browser (Linux) / System browser / Custom browser command | Embedded + external |
 
 ## Installation
@@ -112,7 +113,7 @@ verify a download with
 `gh attestation verify <file> --repo totoshko88/RustConn`
 ([details](docs/INSTALL.md#verifying-a-file-downloaded-from-a-github-release)).
 
-Keyboard shortcuts are customizable in Settings → Keybindings; press `Ctrl+?`
+Keyboard shortcuts are customizable in Settings → Interface → Keyboard Shortcuts; press `Ctrl+?`
 in the app for the complete, always-current list.
 
 ### Official sources
@@ -145,6 +146,8 @@ forks.
 | [Build Guide](docs/BUILD.md) | Building from source, feature flags, per-distro prerequisites |
 | [macOS Build](docs/MACOS_BUILD.md) | Building and running on macOS, Homebrew, DMG packaging |
 | [Windows / WSL2](docs/WSL.md) | Running RustConn on Windows via WSLg |
+| [Snap](docs/SNAP.md) | Snap interfaces to connect, bundled components and known limits |
+| [Bitwarden Setup](docs/BITWARDEN_SETUP.md) | Using the Bitwarden CLI as the secret backend |
 | [CLI Reference](docs/CLI_REFERENCE.md) | `rustconn-cli` commands and examples |
 | [Architecture](docs/ARCHITECTURE.md) | Crate structure and design decisions |
 | [CI & Build Flow](docs/CI_BUILD_FLOW.md) | CI pipelines, OBS packaging, Flathub release process |
@@ -194,3 +197,5 @@ GPL-3.0-or-later — Made with ❤️ in Ukraine 🇺🇦
 From release 0.24.11, the author's own material carries additional terms under
 GPL-3.0 section 7 (author attribution, the origin of modified versions, and the
 use of the name), set out in [NOTICE](NOTICE).
+
+The brand icons on the Font Awesome page of the icon picker are from [Font Awesome Free](https://fontawesome.com) 7.3.1, copyright Fonticons, Inc., licensed CC BY 4.0 (see `rustconn/assets/fontawesome/LICENSE.txt`).

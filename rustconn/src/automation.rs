@@ -13,8 +13,8 @@ use gtk4::glib;
 use gtk4::glib::ControlFlow;
 use rustconn_core::automation::{ExpectEngine, ExpectRule};
 use uuid::Uuid;
+use vte4::Terminal;
 use vte4::prelude::*;
-use vte4::{Format, Terminal};
 use zeroize::{Zeroize, Zeroizing};
 
 /// How many times one credential-carrying rule may answer in a single session.
@@ -49,6 +49,58 @@ struct AnsweredPrompt {
     count: u32,
 }
 
+/// The scrollback an in-place reconnect kept above the new process's output.
+///
+/// The read starts a screenful above the cursor, so right after a reconnect
+/// it still shows the previous process's last screen, and with it the prompt
+/// a rule answered then, or the one the session died at. Matching that line would type the
+/// response before the new process asks for it: a password echoed on screen,
+/// or a command line on the remote shell. A re-armed session therefore reads
+/// only what lies below the reconnect rule.
+struct KeptHistory {
+    /// The reconnect rule as the terminal shows it; its time stamp makes it
+    /// this reconnect's own.
+    rule_line: String,
+    /// The cursor when the rules were armed.
+    armed_at: (i64, i64),
+    /// VTE has drawn the rule, so a read without it means it scrolled away.
+    drawn: bool,
+}
+
+impl KeptHistory {
+    /// The part of `content` the rules may match.
+    fn readable(&mut self, content: &str, cursor: (i64, i64)) -> Zeroizing<String> {
+        // The rule was fed before the new process started, so VTE draws it
+        // before anything that process prints, and drawing it moves the
+        // cursor. Until then the whole read is the previous process's.
+        self.drawn |= cursor != self.armed_at;
+        let (readable, found) = below_kept_history(content, &self.rule_line, self.drawn);
+        self.drawn |= found;
+        Zeroizing::new(readable.to_owned())
+    }
+}
+
+/// The lines of `content` below the last line that is `rule_line`, and whether
+/// there was one.
+///
+/// Without that line the whole read is returned once the rule has been
+/// `drawn` (it scrolled out of the read), and nothing before that.
+fn below_kept_history<'a>(content: &'a str, rule_line: &str, drawn: bool) -> (&'a str, bool) {
+    let mut below = None;
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == rule_line {
+            below = Some(offset);
+        }
+    }
+    match below {
+        Some(start) => (&content[start..], true),
+        None if drawn => (content, false),
+        None => ("", false),
+    }
+}
+
 /// Shared state for automation engine
 struct AutomationState {
     /// The expect engine that handles pattern matching and priority sorting
@@ -67,6 +119,8 @@ struct AutomationState {
     credential_rules: HashSet<Uuid>,
     /// Per-rule latch and fire tally, keyed by rule id.
     answered: HashMap<Uuid, AnsweredPrompt>,
+    /// Set when the rules were re-armed by a reconnect that kept the scrollback.
+    kept_history: Option<KeptHistory>,
 }
 
 impl Drop for AutomationState {
@@ -164,7 +218,13 @@ impl AutomationSession {
     /// Creates a new automation session from pre-resolved expect rules
     ///
     /// Rules should already have variable substitution applied to their responses.
-    pub(crate) fn new(terminal: Terminal, rules: Vec<PreparedExpectRule>) -> Self {
+    /// `kept_history_rule` is the reconnect rule fed below the scrollback an
+    /// in-place reconnect kept; the rules then match only below it.
+    pub(crate) fn new(
+        terminal: Terminal,
+        rules: Vec<PreparedExpectRule>,
+        kept_history_rule: Option<String>,
+    ) -> Self {
         tracing::info!("AutomationSession: Created with {} rules", rules.len());
         for rule in &rules {
             // The response is deliberately NOT logged, only its length: a rule
@@ -215,6 +275,11 @@ impl AutomationSession {
             poll_count: 0,
             credential_rules,
             answered: HashMap::new(),
+            kept_history: kept_history_rule.map(|rule_line| KeptHistory {
+                rule_line,
+                armed_at: terminal.cursor_position(),
+                drawn: false,
+            }),
         }));
 
         // Start polling timer to check terminal content. The source ID is kept
@@ -281,58 +346,57 @@ impl AutomationSession {
         result
     }
 
-    /// Reads the terminal's whole visible grid as text.
+    /// Reads the screen the session's prompt is on, as plain text.
+    ///
+    /// The screen around the cursor ([`crate::terminal::screen_text`]).
+    /// Reading rows from `0` returned the oldest scrollback once a reconnect
+    /// kept the history, so the read stopped changing and the content-change
+    /// gate in `check_terminal_content` skipped every match from then on.
     ///
     /// Scrubbed on drop: a terminal echoes what was typed into it, so the grid
     /// can hold a credential a moment after one was sent.
     fn visible_text(terminal: &Terminal) -> Zeroizing<String> {
-        let row_count = terminal.row_count();
-        Zeroizing::new(
-            if let (Some(text), _) = terminal.text_range_format(
-                Format::Text,
-                0,             // start row
-                0,             // start col
-                row_count - 1, // end row (last visible row)
-                -1,            // end col (-1 = end of line)
-            ) {
-                text.to_string()
-            } else {
-                String::new()
-            },
-        )
+        let text = Zeroizing::new(crate::terminal::screen_text(terminal));
+        // Colored prompts (Clink on cmd.exe, Oh My Zsh, …) leave ANSI escape
+        // sequences in the text layer; matching, the active-line latch and the
+        // Pattern Tester all run on plain text, so the escapes come out here,
+        // once.
+        Zeroizing::new(rustconn_core::session::strip_ansi_escapes(&text))
     }
 
-    /// Index of the active prompt line: the last line with anything on it.
+    /// The text of the line the cursor sits on, trimmed.
     ///
-    /// A forward scan, because `str::lines` is not a double-ended iterator.
-    /// Returns `None` for an empty or all-blank grid, which fails closed — no
-    /// rule fires rather than every rule firing against nothing.
-    fn active_line_index(content: &str) -> Option<usize> {
-        let mut active = None;
-        for (index, line) in content.lines().enumerate() {
-            if !line.trim().is_empty() {
-                active = Some(index);
-            }
-        }
-        active
+    /// A prompt that wants typing has the cursor on it. The polled window
+    /// covers two screens around the cursor, and a busy program redraws other
+    /// lines all the time — a transcript line or a status bar that happens to
+    /// contain the pattern must not answer. Read straight from the buffer row,
+    /// with no last-non-empty fallback: a cursor parked on a blank row (below a
+    /// prompt that ends in a newline, for one) answers nothing rather than
+    /// answering the line above it, and the next poll catches the prompt the
+    /// moment anything is typed on its row.
+    fn cursor_line(terminal: &Terminal) -> Option<String> {
+        let (_col, row) = terminal.cursor_position();
+        // The end column bounds the row, and `-1` reads none of it: with `-1`
+        // this line was always empty, so no repeatable rule (sudo, su, doas)
+        // ever answered (issue #531, since 0.27.7).
+        let (text, _len) =
+            terminal.text_range_format(vte4::Format::Text, row, 0, row, terminal.column_count());
+        text.map(|line| {
+            let line = rustconn_core::session::strip_ansi_escapes(&line);
+            line.trim().to_string()
+        })
     }
 
-    /// The text of the active prompt line, trimmed.
-    fn active_line_text(content: &str) -> Option<&str> {
-        let index = Self::active_line_index(content)?;
-        content.lines().nth(index).map(str::trim)
-    }
-
-    /// Whether a rule that matched line `index` may fire.
+    /// Whether a rule that matched `line` may fire.
     ///
-    /// A rule that can fire repeatedly is restricted to the active prompt line,
+    /// A rule that can fire repeatedly is restricted to the cursor's line,
     /// because the whole visible grid is rescanned on every change and a prompt
     /// that has already been answered stays on screen. Without this a non-one-shot
     /// sudo rule re-fires on the next screen update and types the password as a
     /// shell command. One-shot rules keep scanning everything: they are removed
     /// the first time they match, so they cannot repeat.
-    fn should_fire(one_shot: bool, index: usize, active_line: Option<usize>) -> bool {
-        one_shot || active_line == Some(index)
+    fn should_fire(one_shot: bool, line: &str, cursor_line: Option<&str>) -> bool {
+        one_shot || cursor_line == Some(line.trim())
     }
 
     fn check_terminal_content(terminal: &Terminal, state: &Rc<RefCell<AutomationState>>) {
@@ -370,7 +434,10 @@ impl AutomationSession {
             return;
         }
 
-        let content = Self::visible_text(terminal);
+        let mut content = Self::visible_text(terminal);
+        if let Some(kept) = state_ref.kept_history.as_mut() {
+            content = kept.readable(&content, terminal.cursor_position());
+        }
 
         // Check if content changed
         let content_changed = content != state_ref.last_content;
@@ -394,11 +461,10 @@ impl AutomationSession {
 
         state_ref.last_content = content.clone();
 
-        let active_line = Self::active_line_index(&content);
+        // The line a repeatable rule may answer: the one the cursor sits on.
         // Owned, because the latch below is updated while `content` is still
         // borrowed by the match loop.
-        let active_text: Option<String> =
-            Self::active_line_text(&content).map(std::string::ToString::to_string);
+        let active_text = Self::cursor_line(terminal);
 
         // Open the latch of any rule whose answered prompt is no longer the
         // active line: that prompt went away, so the next one is a new occurrence
@@ -415,7 +481,7 @@ impl AutomationSession {
         // them (issue #257) are scrubbed from memory as soon as they are sent.
         let mut matches: Vec<PendingResponse> = Vec::new();
 
-        for (index, line) in content.lines().enumerate() {
+        for line in content.lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -429,7 +495,17 @@ impl AutomationSession {
                     continue;
                 }
 
-                if !Self::should_fire(rule.one_shot, index, active_line) {
+                if !Self::should_fire(rule.one_shot, line, active_text.as_deref()) {
+                    // Lengths only: the line may be a prompt, never a secret,
+                    // but the cursor line can hold anything the user typed.
+                    // Trace, not debug: an answered prompt stays on screen and
+                    // this fires on every redraw after it.
+                    tracing::trace!(
+                        rule_id = %rule.id,
+                        matched_line_len = line.trim().chars().count(),
+                        cursor_line_len = active_text.as_deref().map(|l| l.chars().count()),
+                        "AutomationSession: rule matched a line that is not the cursor line; not answering"
+                    );
                     continue;
                 }
 
@@ -549,8 +625,8 @@ impl AutomationSession {
                             // history. Matching the active line against the line
                             // that fired is what keeps the delay from becoming
                             // the very leak the active-line rule prevents.
-                            let content = Self::visible_text(&terminal);
-                            if Self::active_line_text(&content) != Some(expect_line.as_str()) {
+                            if Self::cursor_line(&terminal).as_deref() != Some(expect_line.as_str())
+                            {
                                 tracing::warn!(
                                     %rule_id,
                                     "Prompt left the active line during the configured delay; \
@@ -692,55 +768,165 @@ mod tests {
     mod active_line {
         use super::super::AutomationSession;
 
+        /// A repeating rule answers only on the line the cursor sits on: a
+        /// transcript line, a status bar or a redrawn old prompt elsewhere in
+        /// the polled window must not fire it (an agent interface that redraws
+        /// continuously used to re-fire on every redraw).
         #[test]
-        fn the_active_line_is_the_last_line_with_anything_on_it() {
-            let grid = "$ sudo -v\n[sudo] password for u:\n\n\n";
-            assert_eq!(AutomationSession::active_line_index(grid), Some(1));
+        fn only_a_one_shot_rule_may_fire_off_the_cursor_line() {
+            let prompt = "[sudo] password for u:";
+            assert!(AutomationSession::should_fire(true, "anything", None));
+            assert!(AutomationSession::should_fire(false, prompt, Some(prompt)));
+            assert!(!AutomationSession::should_fire(
+                false,
+                "user@web's password:",
+                Some(prompt)
+            ));
+        }
+
+        /// The cursor line is read from a real VTE grid. It used to pass `-1`
+        /// as the end column, which reads nothing, so every repeatable rule
+        /// was refused on every prompt (issue #531).
+        #[test]
+        #[ignore = "initialises GTK: needs a display and its own process"]
+        fn the_cursor_line_reads_the_prompt_the_cursor_sits_on() {
+            use vte4::prelude::*;
+            if gtk4::init().is_err() {
+                return;
+            }
+            let terminal = vte4::Terminal::new();
+            terminal.set_size(80, 10);
+            terminal.feed("$ sudo true\r\n[sudo] Mot de passe de admin\u{a0}: ".as_bytes());
+            let ctx = gtk4::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while terminal.cursor_position().1 < 1 && std::time::Instant::now() < deadline {
+                ctx.iteration(false);
+            }
             assert_eq!(
-                AutomationSession::active_line_text(grid),
+                AutomationSession::cursor_line(&terminal).as_deref(),
+                Some("[sudo] Mot de passe de admin\u{a0}:")
+            );
+        }
+
+        /// The comparison is on trimmed text: prompts carry trailing spaces
+        /// from full-row cursor clears.
+        #[test]
+        fn the_cursor_line_is_compared_trimmed() {
+            assert!(AutomationSession::should_fire(
+                false,
+                "  [sudo] password for u:  ",
                 Some("[sudo] password for u:")
-            );
+            ));
+            assert!(!AutomationSession::should_fire(
+                false,
+                "[sudo] password for u:",
+                None
+            ));
+        }
+
+        /// With the cursor on a blank row a repeating rule cannot fire at all:
+        /// nothing is being asked for at the cursor.
+        #[test]
+        fn a_repeating_rule_never_fires_on_a_blank_cursor_row() {
+            assert!(!AutomationSession::should_fire(
+                false,
+                "[sudo] password for u:",
+                None
+            ));
+        }
+
+        /// A prompt under a tmux/screen status bar fires again: the cursor sits
+        /// on the prompt itself, and the status bar below it is no longer what
+        /// decides. The old last-non-empty-line rule read this as the accepted
+        /// trade-off the other way — a login prompt under such a bar never
+        /// fired at all.
+        #[test]
+        fn a_prompt_under_a_status_bar_fires_when_the_cursor_is_on_it() {
+            assert!(AutomationSession::should_fire(
+                false,
+                "[sudo] password for u:",
+                Some("[sudo] password for u:")
+            ));
+            assert!(!AutomationSession::should_fire(
+                false,
+                "[0] 0:bash*  \"host\" 12:00",
+                Some("[sudo] password for u:")
+            ));
+        }
+    }
+
+    /// A reconnect that kept the scrollback re-arms the rules below it.
+    mod kept_history {
+        use super::super::{KeptHistory, below_kept_history};
+
+        const RULE: &str = "── Reconnected at 2026-12-09 10:00:00 ──";
+
+        /// What the screen shows after a reconnect: the previous process's
+        /// last lines, its password prompt among them, then the rule.
+        const SCREEN: &str = "user@web's password:\nweb:~$ exit\n\n── Reconnected at 2026-12-09 10:00:00 ──\n⚡ Executing: ssh user@web\n\nuser@web's password:";
+
+        fn kept() -> KeptHistory {
+            KeptHistory {
+                rule_line: RULE.to_owned(),
+                armed_at: (12, 40),
+                drawn: false,
+            }
         }
 
         #[test]
-        fn whitespace_only_lines_do_not_count_as_active() {
+        fn only_the_lines_below_the_rule_are_read() {
+            let (readable, found) = below_kept_history(SCREEN, RULE, false);
+            assert!(found);
             assert_eq!(
-                AutomationSession::active_line_index("a\n   \n\t\n"),
-                Some(0)
+                readable,
+                "⚡ Executing: ssh user@web\n\nuser@web's password:"
             );
         }
 
-        /// Fails closed: nothing to answer rather than everything matching.
+        /// Before VTE draws the rule, the whole screen is the previous
+        /// process's; its prompt must not be answered.
         #[test]
-        fn an_empty_grid_has_no_active_line() {
-            assert_eq!(AutomationSession::active_line_index(""), None);
-            assert_eq!(AutomationSession::active_line_index("\n  \n\t"), None);
-            assert_eq!(AutomationSession::active_line_text("   "), None);
+        fn nothing_is_read_before_the_rule_is_drawn() {
+            let mut kept = kept();
+            let stale = "user@web's password:\nweb:~$ exit";
+            assert_eq!(kept.readable(stale, (12, 40)).as_str(), "");
+            assert!(!kept.drawn);
         }
 
-        /// A one-shot rule scans the whole grid; a repeating one is pinned to the
-        /// active line, which is what stops a sudo rule re-firing on a redraw.
+        /// The rule has scrolled out of the read: everything left is new.
         #[test]
-        fn only_a_one_shot_rule_may_fire_off_the_active_line() {
-            assert!(AutomationSession::should_fire(true, 0, Some(5)));
-            assert!(!AutomationSession::should_fire(false, 0, Some(5)));
-            assert!(AutomationSession::should_fire(false, 5, Some(5)));
+        fn a_rule_that_scrolled_away_leaves_the_whole_read() {
+            let mut kept = kept();
+            assert_eq!(
+                kept.readable(SCREEN, (0, 44)).as_str(),
+                "⚡ Executing: ssh user@web\n\nuser@web's password:"
+            );
+            let later = "line\n[sudo] password for user:";
+            assert_eq!(kept.readable(later, (29, 90)).as_str(), later);
         }
 
-        /// With no active line a repeating rule cannot fire at all.
+        /// VTE drew the rule and a screenful of new output in one pass, so the
+        /// first read never shows it; the cursor has moved, so it was drawn.
         #[test]
-        fn a_repeating_rule_never_fires_without_an_active_line() {
-            assert!(!AutomationSession::should_fire(false, 0, None));
+        fn a_moved_cursor_means_the_rule_was_drawn() {
+            let mut kept = kept();
+            let new_output = "motd\n[sudo] password for user:";
+            assert_eq!(kept.readable(new_output, (29, 70)).as_str(), new_output);
         }
 
-        /// A prompt under a tmux/screen status bar is not the last non-empty line,
-        /// so injection does not happen. Documented as the accepted trade-off: the
-        /// guard fails closed, which is the right direction for a credential.
+        /// A rule of an earlier reconnect is part of the kept scrollback too.
         #[test]
-        fn a_status_bar_below_the_prompt_keeps_a_repeating_rule_from_firing() {
-            let grid = "[sudo] password for u:\n[0] 0:bash*  \"host\" 12:00\n";
-            assert_eq!(AutomationSession::active_line_index(grid), Some(1));
-            assert!(!AutomationSession::should_fire(false, 0, Some(1)));
+        fn an_older_reconnect_rule_is_not_this_one() {
+            let older = "── Reconnected at 2026-12-09 09:00:00 ──\nuser@web's password:";
+            let mut kept = kept();
+            assert_eq!(kept.readable(older, (12, 40)).as_str(), "");
+        }
+
+        /// Two reconnects in one second draw the same rule; the newest wins.
+        #[test]
+        fn the_last_matching_rule_wins() {
+            let twice = format!("{RULE}\nold prompt:\n{RULE}\nnew");
+            assert_eq!(below_kept_history(&twice, RULE, false), ("new", true));
         }
     }
 

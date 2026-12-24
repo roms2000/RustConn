@@ -42,6 +42,9 @@ const MIN_HEIGHT: i32 = 300;
 /// Callback slot invoked with the window's own session id.
 type SessionCallback = Rc<RefCell<Option<Box<dyn Fn(Uuid)>>>>;
 
+/// Callback asking whether closing a session now needs the user's confirmation.
+type SessionQuery = Rc<RefCell<Option<Box<dyn Fn(Uuid) -> bool>>>>;
+
 /// Identity and labelling of the session a detached window is built for.
 pub struct DetachedWindowParams<'a> {
     /// Session whose widget the window hosts.
@@ -73,6 +76,17 @@ fn display_name<'a>(connection: &'a str, protocol: &'a str) -> &'a str {
     }
 }
 
+/// Whether a close request must be held for the connected-session question
+/// (issue #505, pure).
+///
+/// A window closing because its session moved back into a tab (`attaching`),
+/// one the application closes itself, and one the user already answered never
+/// ask; otherwise the window asks exactly when the session's own rule does
+/// (`session_asks`: setting on, connected, not a local shell).
+const fn close_needs_confirm(attaching: bool, confirmed: bool, session_asks: bool) -> bool {
+    !attaching && !confirmed && session_asks
+}
+
 /// A top-level window hosting exactly one detached session.
 pub struct DetachedSessionWindow {
     window: adw::ApplicationWindow,
@@ -97,10 +111,22 @@ pub struct DetachedSessionWindow {
     /// The primary menu (F10). The window layer turns its `primary` flag off
     /// while keyboard passthrough is on, as the main window does with its own.
     menu_button: MenuButton,
+    /// The header bar, so the window layer can add its own buttons
+    /// ([`Self::pack_header_end`]).
+    header: adw::HeaderBar,
     /// Set while the window is closing because its session moved back into a
     /// tab, so the close handler skips teardown. Same distinction
     /// `parked_in_split` makes for tabs.
     attaching: Rc<Cell<bool>>,
+    /// Set once the user answered the close question, or when the application
+    /// closes the window itself ([`Self::close`]): the next close request goes
+    /// through without asking.
+    confirmed: Rc<Cell<bool>>,
+    /// A close question is open, so a second request opens no second dialog.
+    asking: Rc<Cell<bool>>,
+    /// Whether closing the session needs confirming now, answered live from the
+    /// notebook's state and the setting (issue #505).
+    would_ask: SessionQuery,
     presentation: Rc<RefCell<DetachPresentation>>,
     on_attach: SessionCallback,
     on_close: SessionCallback,
@@ -182,11 +208,10 @@ impl DetachedSessionWindow {
         }
 
         // Per-window wiring the main window gets in `app.rs`: the non-Latin
-        // layout accelerator fallback plus the compact chrome. `set_compact_prefs`
+        // layout accelerator fallback plus the compact chrome. `set_compact_pref`
         // already iterates every application window, so later preference changes
         // reach this window without extra code.
         crate::app::install_layout_independent_accels(&window, app);
-        crate::app::watch_window_for_compact(window.upcast_ref());
         crate::app::recompute_window_compact(window.upcast_ref());
 
         let detached = Self {
@@ -199,10 +224,14 @@ impl DetachedSessionWindow {
             disconnect_banner,
             attach_button,
             menu_button,
+            header,
             attaching: Rc::new(Cell::new(false)),
             presentation: Rc::new(RefCell::new(DetachPresentation::default())),
             on_attach: Rc::new(RefCell::new(None)),
             on_close: Rc::new(RefCell::new(None)),
+            confirmed: Rc::new(Cell::new(false)),
+            asking: Rc::new(Cell::new(false)),
+            would_ask: Rc::new(RefCell::new(None)),
         };
         detached.connect_attach_button();
         detached.connect_close_handler();
@@ -236,15 +265,49 @@ impl DetachedSessionWindow {
     /// Runs session teardown when the user closes the window.
     ///
     /// A close that follows [`Self::begin_attach`] means the session moved back
-    /// into a tab, so it proceeds silently.
+    /// into a tab, so it proceeds silently. A connected session is held first
+    /// (issue #505): the request returns `Stop`, the question is asked, and the
+    /// answer closes the window again, once. Cancel leaves everything as it was.
     fn connect_close_handler(&self) {
         let attaching = Rc::clone(&self.attaching);
+        let confirmed = Rc::clone(&self.confirmed);
+        let asking = Rc::clone(&self.asking);
+        let would_ask = Rc::clone(&self.would_ask);
+        let window_title = self.window_title.clone();
         let on_close = Rc::clone(&self.on_close);
         let session_id = self.session_id;
-        self.window.connect_close_request(move |_window| {
+        self.window.connect_close_request(move |window| {
             if attaching.get() {
                 tracing::debug!(session = %session_id, "detached window closing for attach");
                 return glib::Propagation::Proceed;
+            }
+            // The callback is read and released before anything else runs.
+            let session_asks = would_ask
+                .try_borrow()
+                .ok()
+                .and_then(|query| query.as_ref().map(|ask| ask(session_id)))
+                .unwrap_or(false);
+            if close_needs_confirm(attaching.get(), confirmed.get(), session_asks) {
+                if !asking.replace(true) {
+                    let dialog = crate::terminal::connected_close_dialog(&window_title.title());
+                    let window_weak = window.downgrade();
+                    let (confirmed, asking) = (Rc::clone(&confirmed), Rc::clone(&asking));
+                    dialog.connect_response(None, move |_, response| {
+                        asking.set(false);
+                        if response == "close" {
+                            confirmed.set(true);
+                            let window_weak = window_weak.clone();
+                            // After the response signal has returned.
+                            glib::idle_add_local_once(move || {
+                                if let Some(window) = window_weak.upgrade() {
+                                    window.close();
+                                }
+                            });
+                        }
+                    });
+                    dialog.present(Some(window));
+                }
+                return glib::Propagation::Stop;
             }
             tracing::info!(session = %session_id, "detached window closed by user");
             if let Some(ref callback) = *on_close.borrow() {
@@ -329,9 +392,15 @@ impl DetachedSessionWindow {
         self.title_handles().apply(title);
     }
 
+    /// Adds `widget` to the end of the header bar, before the widgets added
+    /// earlier (the primary menu stays rightmost).
+    pub fn pack_header_end(&self, widget: &impl IsA<gtk4::Widget>) {
+        self.header.pack_end(widget);
+    }
+
     /// Clones out everything needed to retitle this window.
     ///
-    /// Lets [`DetachedWindowRegistry::rename_connection`] drop its map borrow
+    /// Lets [`DetachedWindowRegistry::retitle_sessions`] drop its map borrow
     /// before it touches GTK: `set_session_title` needs the window value, and
     /// reaching it through the registry would hold the borrow across two setters.
     #[must_use]
@@ -398,9 +467,40 @@ impl DetachedSessionWindow {
         self.attaching.set(true);
     }
 
-    /// Closes the window.
+    /// Closes the window on the application's behalf, without asking.
+    ///
+    /// The user's close (the window's X button, Ctrl+W) goes through the close
+    /// request instead; see [`Self::request_close`].
     pub fn close(&self) {
+        self.confirmed.set(true);
         self.window.close();
+    }
+
+    /// Closes the window as the user would: a connected session asks first.
+    pub fn request_close(&self) {
+        self.window.close();
+    }
+
+    /// Whether a user's close would ask now (issue #505): the setting is on and
+    /// the session is connected. Read live, so a settings change applies to
+    /// windows that are already open.
+    #[must_use]
+    pub fn close_would_ask(&self) -> bool {
+        let session_id = self.session_id;
+        self.would_ask
+            .try_borrow()
+            .ok()
+            .and_then(|query| query.as_ref().map(|ask| ask(session_id)))
+            .unwrap_or(false)
+            && close_needs_confirm(self.attaching.get(), self.confirmed.get(), true)
+    }
+
+    /// Sets how the window learns whether closing its session needs confirming.
+    pub fn set_close_would_ask<F>(&self, query: F)
+    where
+        F: Fn(Uuid) -> bool + 'static,
+    {
+        *self.would_ask.borrow_mut() = Some(Box::new(query));
     }
 
     /// Sets the callback invoked when the attach button is clicked.
@@ -475,7 +575,6 @@ fn build_menu_button(session_id: Uuid) -> MenuButton {
     let app_section = gio::Menu::new();
     app_section.append(Some(&i18n("Keyboard Shortcuts")), Some("app.shortcuts"));
     app_section.append(Some(&i18n("Help")), Some("app.help"));
-    app_section.append(Some(&i18n("Debug Logging")), Some("app.debug-log"));
     app_section.append(Some(&i18n("About RustConn")), Some("app.about"));
     let menu = gio::Menu::new();
     menu.append_section(None, &session_section);
@@ -484,11 +583,11 @@ fn build_menu_button(session_id: Uuid) -> MenuButton {
 
     let button = MenuButton::builder()
         .icon_name("open-menu-symbolic")
-        .tooltip_text(i18n("Menu (F10)"))
+        .tooltip_text(i18n("Main Menu (F10)"))
         .menu_model(&menu)
         .primary(true)
         .build();
-    button.update_property(&[gtk4::accessible::Property::Label(&i18n("Menu"))]);
+    button.update_property(&[gtk4::accessible::Property::Label(&i18n("Main Menu"))]);
     button
 }
 
@@ -648,28 +747,36 @@ impl DetachedWindowRegistry {
             .map(DetachedSessionWindow::presentation)
     }
 
-    /// Retitles every window of a connection after it was renamed.
-    ///
-    /// Returns how many windows were retitled. The title widgets are cloned out
-    /// first and the map borrow released, so no borrow is held while GTK updates
-    /// a window title — the same shape [`Self::present`] uses.
-    pub fn rename_connection(&self, connection_id: Uuid, new_name: &str) -> usize {
-        let affected: Vec<TitleHandles> = self
+    /// Retitles every window and group-window tab with the name `title_of`
+    /// gives its session, after the tab title format or a folder changed, or
+    /// a connection was renamed (issue #597). A session `title_of` does not
+    /// know keeps its title. Returns how many titles were written.
+    pub fn retitle_sessions(&self, title_of: &dyn Fn(Uuid) -> Option<String>) -> usize {
+        // Cloned out first, so no registry borrow is held while GTK runs.
+        let windows: Vec<(Uuid, TitleHandles)> = self
             .windows
             .borrow()
-            .values()
-            .filter(|window| window.connection_id() == connection_id)
-            .map(DetachedSessionWindow::title_handles)
+            .iter()
+            .map(|(session, window)| (*session, window.title_handles()))
             .collect();
-        for handles in &affected {
-            handles.apply(new_name);
+        let mut written = 0;
+        for (session, handles) in &windows {
+            if let Some(title) = title_of(*session) {
+                handles.apply(&title);
+                written += 1;
+            }
         }
         let groups: Vec<Rc<SessionGroupWindow>> = self.groups.borrow().values().cloned().collect();
-        let tabs: usize = groups
-            .iter()
-            .map(|group| group.rename_connection(connection_id, new_name))
-            .sum();
-        affected.len() + tabs
+        for group in &groups {
+            for session in group.sessions() {
+                if let Some(title) = title_of(session)
+                    && group.set_session_title(session, &title)
+                {
+                    written += 1;
+                }
+            }
+        }
+        written
     }
 
     /// Marks (or unmarks) a session's window as disconnected.
@@ -726,7 +833,7 @@ impl DetachedWindowRegistry {
     /// Marks or unmarks a session's tab as View Only, wherever that tab is.
     ///
     /// A session parked in a session group window keeps a tab there, and it
-    /// carries the same 👁 prefix the main window's tabs do. A session in its
+    /// carries the same View Only eye the main window's tabs do. A session in its
     /// own detached window has no tab at all, so there is nothing to mark and
     /// this reports `false` — the state itself is still kept by the caller.
     #[must_use]
@@ -738,7 +845,47 @@ impl DetachedWindowRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::detached_window_title;
+    use super::{close_needs_confirm, detached_window_title};
+
+    /// Answers the question shown over `window` as a click on `response` does:
+    /// the dialog closes and its `response` signal carries `response`.
+    fn answer_question(window: &libadwaita::ApplicationWindow, response: &str) {
+        use libadwaita::prelude::*;
+        let dialog = window
+            .visible_dialog()
+            .and_downcast::<libadwaita::AlertDialog>()
+            .expect("a question is shown");
+        dialog.set_close_response(response);
+        assert!(dialog.close(), "the question can be closed");
+    }
+
+    /// Runs the main loop until `ready` holds, for at most two seconds.
+    fn pump_until(ready: impl Fn() -> bool) -> bool {
+        let context = gtk4::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready() && std::time::Instant::now() < deadline {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ready()
+    }
+
+    /// Only a close the user makes of a connected session asks: a move back
+    /// into a tab, an application close and an answered question do not.
+    #[test]
+    fn a_close_asks_only_for_a_connected_session_the_user_closes() {
+        for attaching in [false, true] {
+            for confirmed in [false, true] {
+                for asks in [false, true] {
+                    assert_eq!(
+                        close_needs_confirm(attaching, confirmed, asks),
+                        asks && !attaching && !confirmed,
+                        "attaching={attaching} confirmed={confirmed} asks={asks}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn window_title_names_the_connection_and_the_application() {
@@ -752,5 +899,104 @@ mod tests {
     fn window_title_falls_back_to_the_protocol_without_a_connection_name() {
         assert_eq!(detached_window_title("", "SSH"), "SSH — RustConn");
         assert_eq!(detached_window_title("   ", "VNC"), "VNC — RustConn");
+    }
+
+    /// A connected session's window is held on a user close and asks; only the
+    /// answer "Close Tab" ends the session. The move back into a tab and the
+    /// application's own close never ask, and each ends the session only
+    /// through the one close.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn a_connected_detached_window_is_held_until_answered() {
+        use super::{DetachedSessionWindow, DetachedWindowParams};
+        use gtk4::prelude::*;
+        use libadwaita as adw;
+        use libadwaita::prelude::AdwApplicationWindowExt;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use uuid::Uuid;
+
+        if adw::init().is_err() {
+            return;
+        }
+        let app = adw::Application::builder()
+            .application_id("io.github.totoshko88.RustConn.Test.DetachedConnected")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let _ = app.register(None::<&gtk4::gio::Cancellable>);
+        let make = |n: u128| {
+            let params = DetachedWindowParams {
+                session_id: Uuid::from_u128(n),
+                connection_id: Uuid::from_u128(9),
+                title: "host",
+                protocol: "SSH",
+            };
+            // Each window gets its own content: a widget has one parent.
+            let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            let window = DetachedSessionWindow::new(&app, &params, &content);
+            // `gtk_window_close` ignores a window that was never realized, so an
+            // unshown window would pass every "nothing ended" check vacuously.
+            window.present();
+            window
+        };
+        let asks = Rc::new(Cell::new(true));
+        let ended = Rc::new(Cell::new(0));
+        let wire = |window: &DetachedSessionWindow| {
+            let asks = Rc::clone(&asks);
+            window.set_close_would_ask(move |_| asks.get());
+            let ended = Rc::clone(&ended);
+            window.set_on_close(move |_| ended.set(ended.get() + 1));
+        };
+
+        // User close: held, asking, nothing ended.
+        let held = make(1);
+        wire(&held);
+        assert!(held.close_would_ask());
+        held.request_close();
+        assert_eq!(ended.get(), 0);
+        assert!(held.asking.get());
+        assert!(
+            held.window.visible_dialog().is_some(),
+            "the question is shown"
+        );
+
+        // A second close while the question is up reaches libadwaita's dialog
+        // host first, which dismisses the question like Cancel: no second
+        // dialog, nothing ended.
+        held.request_close();
+        assert_eq!(ended.get(), 0);
+        assert!(!held.asking.get());
+        assert!(held.window.visible_dialog().is_none());
+
+        // Asked again and answered "Close Tab": it closes once, after the
+        // response signal has returned.
+        held.request_close();
+        answer_question(&held.window, "close");
+        assert!(
+            pump_until(|| ended.get() == 1),
+            "the answer ends the session"
+        );
+
+        // Moving back into a tab ends nothing and asks nothing.
+        let moving = make(2);
+        wire(&moving);
+        moving.begin_attach();
+        assert!(!moving.close_would_ask());
+        moving.request_close();
+        assert_eq!(ended.get(), 1);
+
+        // The setting off, applied live, closes at once.
+        let off = make(3);
+        wire(&off);
+        asks.set(false);
+        off.request_close();
+        assert_eq!(ended.get(), 2);
+
+        // The application's own close never asks.
+        asks.set(true);
+        let app_close = make(4);
+        wire(&app_close);
+        app_close.close();
+        assert_eq!(ended.get(), 3);
     }
 }

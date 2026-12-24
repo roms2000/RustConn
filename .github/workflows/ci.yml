@@ -26,6 +26,9 @@ env:
   # framing layer"): force HTTP/1.1 and retry network operations.
   CARGO_HTTP_MULTIPLEXING: 'false'
   CARGO_NET_RETRY: '10'
+  # Fail the GUI build when glib-compile-resources is missing instead of shipping
+  # an empty Font Awesome resource (rustconn/build.rs).
+  RUSTCONN_REQUIRE_FONTAWESOME: '1'
   # The development toolchain, pinned so a new stable release cannot turn CI red
   # without a code change. MUST equal `channel` in rust-toolchain.toml and the
   # same variable in release.yml — the `hygiene` job below fails the build if any
@@ -54,7 +57,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -76,7 +79,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
@@ -150,13 +153,13 @@ jobs:
       # version as the locally installed typos-cli (1.50.1) so a CI-only
       # dictionary update cannot produce findings that do not reproduce locally.
       - name: Spell check
-        uses: crate-ci/typos@00f422f3b19c57bc6338715ebfe3316d38768461 # v1.50.3
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
 
       # Prebuilt binary, so this job still needs no Rust toolchain. Pinned by
       # SHA — this action downloads and executes a binary, which is the last
       # place to accept a moving tag.
       - name: Install cargo-machete
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # The tool is version-pinned too, not just the action. An unpinned
           # `cargo-machete` would let a new upstream release turn CI red with no
@@ -250,10 +253,10 @@ jobs:
         run: ./scripts/check-jump-host-wiring.sh
 
       # The GNOME feature ladder (libadwaita/GTK/VTE version -> feature flag) is
-      # duplicated in the Homebrew formula, build-rpm and debian.rules because the
-      # three build systems share no language. When they drift, a channel ships an
-      # old baseline silently — which has happened more than once. This asserts
-      # the version thresholds agree across all three.
+      # duplicated in the Homebrew formula, build-rpm, debian.rules and the OBS
+      # rustconn.spec because those build systems share no language. When they
+      # drift, a channel ships an old baseline silently — which has happened more
+      # than once. This asserts the version thresholds agree across all of them.
       - name: Check feature ladders agree across packaging channels
         run: ./scripts/check-feature-ladders.sh
 
@@ -305,7 +308,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
@@ -417,7 +420,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -430,7 +433,7 @@ jobs:
           prefix-key: ${{ runner.os }}-cargo-test
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Version-pinned like the other tools in this file.
           tool: cargo-nextest@0.9.146
@@ -454,7 +457,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -464,7 +467,7 @@ jobs:
           prefix-key: ${{ runner.os }}-cargo-core
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.146
 
@@ -487,7 +490,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -497,7 +500,7 @@ jobs:
           prefix-key: ${{ runner.os }}-cargo-proptest
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest@0.9.146
 
@@ -515,7 +518,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -545,7 +548,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -553,7 +556,7 @@ jobs:
         uses: ./.github/actions/install-deps
 
       - name: Install Xvfb
-        run: sudo apt-get install -y --no-install-recommends xvfb
+        run: sudo apt-get install -y --no-install-recommends xvfb gdb
 
       - name: Cache cargo (rust-cache)
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -598,7 +601,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust 1.95
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
 
@@ -634,16 +637,19 @@ jobs:
       # This is the single source of truth for RustSec advisories — the
       # advisory ignore list lives in deny.toml [advisories]. (Replaces the
       # separate cargo-audit job, which duplicated that ignore list.)
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   macos-sys:
     name: macOS (-sys crates)
     runs-on: macos-latest
+    # A hung job would otherwise run to GitHub's 360-minute default while the
+    # gate below goes green with a warning. A warm run takes about a minute.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
@@ -702,6 +708,8 @@ jobs:
   macos-formula:
     name: macOS Homebrew formula
     runs-on: macos-latest
+    # Same reason as macos-sys; a full formula build takes about 15 minutes.
+    timeout-minutes: 45
     # Why this job exists.
     #
     # The Homebrew formula (packaging/macos/rustconn.rb) is the primary macOS
@@ -882,7 +890,7 @@ jobs:
           fetch-tags: true
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -897,7 +905,7 @@ jobs:
       - name: Install cargo-semver-checks
         # v2.87.25 or later: v2.87.20 had no prebuilt for cargo-semver-checks 0.51.0 and
         # fell back to a slow cargo-binstall with an "is not supported" warning.
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-semver-checks@0.51.0
 
@@ -959,7 +967,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -972,7 +980,7 @@ jobs:
           prefix-key: ${{ runner.os }}-cargo-powerset
 
       - name: Install cargo-hack
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Version-pinned like the other tools in this file — a moving upstream
           # must not change what CI checks without a commit here.
@@ -1041,7 +1049,7 @@ jobs:
 
       - name: Install Nix
         if: steps.scope.outputs.run == 'true'
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
 
       - name: nix flake check
         if: steps.scope.outputs.run == 'true'
@@ -1075,27 +1083,43 @@ jobs:
       - packaging-metadata
       - nix
     steps:
+      # A macOS job that GitHub never gave a runner (no macOS arm64 capacity:
+      # "The job was not acquired by Runner of type hosted even after multiple
+      # attempts") ends cancelled, and reaches this gate as cancelled or
+      # abandoned. That is GitHub's capacity, not this code, so for the two
+      # macOS jobs it is a warning; a macOS failure still fails the gate.
       - name: Verify no upstream job failed
         shell: bash
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
-          echo "Upstream job results: ${RESULTS}"
           failed=0
-          for r in ${RESULTS}; do
+          while read -r job r; do
+            echo "${job}: ${r}"
             case "$r" in
               success|skipped) ;;
-              failure|cancelled)
-                echo "::error::an upstream job reported '${r}'"
+              cancelled|abandoned)
+                case "$job" in
+                  macos-sys|macos-formula)
+                    echo "::warning::${job} reported '${r}' (no macOS runner was available); not counted as a failure"
+                    ;;
+                  *)
+                    echo "::error::${job} reported '${r}'"
+                    failed=1
+                    ;;
+                esac
+                ;;
+              failure)
+                echo "::error::${job} reported '${r}'"
                 failed=1
                 ;;
               *)
-                echo "::error::an upstream job reported unexpected result '${r}'"
+                echo "::error::${job} reported unexpected result '${r}'"
                 failed=1
                 ;;
             esac
-          done
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<< "${NEEDS}")
           if [ "$failed" -ne 0 ]; then
             echo "CI gate: FAIL"
             exit 1

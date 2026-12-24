@@ -206,8 +206,11 @@ pub fn detached_host_window(session_id: Uuid) -> Option<adw::ApplicationWindow> 
 /// from the rename dialog once the new name is stored (issue #236).
 pub fn rename_open_sessions(notebook: &SharedNotebook, connection_id: Uuid, new_name: &str) {
     let renamed = notebook.rename_connection_sessions(connection_id, new_name);
+    // Only the relabelled sessions are retitled, each from its own metadata:
+    // a custom label stays, and the Host format names each session's own
+    // host (issue #597).
     let retitled = crate::window::detached_window_registry().map_or(0, |registry| {
-        registry.rename_connection(connection_id, new_name)
+        registry.retitle_sessions(&|session| notebook.renamed_session_tab_name(session, &renamed))
     });
     if !renamed.is_empty() || retitled > 0 {
         tracing::debug!(
@@ -235,8 +238,59 @@ pub fn retitle_split_window(
         return;
     };
     let target = crate::terminal::title_session(source.owner, source.focused, &source.displayed);
-    if let Some(info) = notebook.get_session_info(target) {
-        group.set_session_title(source.owner, &info.name);
+    if let Some(name) = notebook.shown_session_name(target) {
+        group.set_session_title(source.owner, &name);
+    }
+}
+
+/// The action that re-applies the tab title format to every open session.
+const RETITLE_TABS_ACTION: &str = "retitle-tabs";
+
+/// Registers `win.retitle-tabs` on the main window (issue #597).
+///
+/// Every sidebar rebuild — a folder renamed or moved, a connection moved or
+/// edited, a sync — activates it ([`request_tab_retitle`]), and so does a
+/// Settings save. The work runs once on the next idle, after the caller has
+/// released the state it may hold for writing, and goes through
+/// [`retitle_open_tabs`].
+pub(super) fn setup_retitle_action(window: &adw::ApplicationWindow, notebook: &SharedNotebook) {
+    let action = gio::SimpleAction::new(RETITLE_TABS_ACTION, None);
+    let notebook = Rc::downgrade(notebook);
+    let pending = Rc::new(std::cell::Cell::new(false));
+    action.connect_activate(move |_, _| {
+        if pending.replace(true) {
+            return;
+        }
+        let notebook = notebook.clone();
+        let pending = Rc::clone(&pending);
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            if let Some(notebook) = notebook.upgrade() {
+                retitle_open_tabs(&notebook);
+            }
+        });
+    });
+    window.add_action(&action);
+}
+
+/// Asks the main window to retitle every open session on the next idle.
+/// A no-op for a widget outside the main window.
+pub(crate) fn request_tab_retitle(widget: &impl IsA<gtk4::Widget>) {
+    if let Err(e) = widget.activate_action(&format!("win.{RETITLE_TABS_ACTION}"), None) {
+        tracing::debug!(error = %e, "tab retitle not available here");
+    }
+}
+
+/// Re-applies the tab title format to every open session: the main window's
+/// tabs, the detached windows and the group windows' tabs (issue #597).
+///
+/// The one function a change of the setting and a renamed or moved folder go
+/// through, so every placement shows the same name. A group-window tab
+/// hosting a split names its focused pane, as in the main window.
+pub fn retitle_open_tabs(notebook: &SharedNotebook) {
+    notebook.retitle_all_sessions();
+    if let Some(registry) = crate::window::detached_window_registry() {
+        registry.retitle_sessions(&|session| notebook.session_tab_name(session));
     }
 }
 
@@ -300,10 +354,15 @@ fn detach_session(
         return false;
     };
 
+    // The window is named as the tab was, by the tab title format (issue #597).
+    let title = targets
+        .notebook
+        .shown_session_name(session_id)
+        .unwrap_or_else(|| info.name.clone());
     let params = DetachedWindowParams {
         session_id,
         connection_id: info.connection_id,
-        title: &info.name,
+        title: &title,
         protocol: &info.protocol.to_uppercase(),
     };
     let detached = DetachedSessionWindow::new(&app, &params, &content);
@@ -446,10 +505,13 @@ fn move_session_to_group_window(
         targets.registry.insert_group(group_id, Rc::clone(&group));
         group
     });
+    let title = targets
+        .notebook
+        .shown_session_name(session_id)
+        .unwrap_or_else(|| info.name.clone());
     group.add_session(
         session_id,
-        info.connection_id,
-        &info.name,
+        &title,
         &info.protocol,
         &targets.notebook.connection_icon_for(info.connection_id),
         &content,
@@ -458,16 +520,20 @@ fn move_session_to_group_window(
     group.present();
 }
 
-/// Re-applies the View Only eye to a tab that just moved into a group window.
+/// Re-applies the View Only eye, and the offline mark that outranks it, to a
+/// tab that just moved into a group window.
 ///
-/// A moved tab is titled from its name, which drops the eye its previous tab
-/// carried; the notebook's state set is the source of truth its own tabs
-/// re-derive from, so this window's tab reads the same.
+/// A moved tab is a new page whose indicator starts empty, and the group
+/// window keeps no state for a session that is not one of its tabs. The
+/// notebook's state sets are the source of truth its own tabs re-derive from,
+/// so this window's tab reads the same, even for a session that moved while
+/// it was offline.
 fn rederive_group_eye(
     notebook: &TerminalNotebook,
     group: &Rc<SessionGroupWindow>,
     session_id: Uuid,
 ) {
+    group.set_session_disconnected(session_id, notebook.is_session_disconnected(session_id));
     group.set_session_view_only(session_id, notebook.is_view_only_session(session_id));
 }
 
@@ -607,6 +673,7 @@ fn move_main_tab_to_group_window(
         .get(&session_id)
         .map(|page| page.title().to_string())
         .filter(|title| whole_split && !title.is_empty())
+        .or_else(|| targets.notebook.shown_session_name(session_id))
         .unwrap_or_else(|| info.name.clone());
     let content = if whole_split {
         targets.notebook.take_split_content(session_id)
@@ -625,7 +692,6 @@ fn move_main_tab_to_group_window(
     group.stop_broadcast();
     group.add_session(
         session_id,
-        info.connection_id,
         &title,
         &info.protocol,
         &targets.notebook.connection_icon_for(info.connection_id),
@@ -666,9 +732,12 @@ fn move_between_group_windows(
     // A moved split keeps naming its focused pane, as it did in the source
     // window (`retitle_split_window`); the next focus change would be too late.
     let focused_name = super::theme_actions::focused_pane(&handles.bridges, session_id)
-        .and_then(|pane| targets.notebook.get_session_info(pane))
-        .map(|pane| pane.name);
-    let title = moved_tab_title(focused_name, &info.name);
+        .and_then(|pane| targets.notebook.shown_session_name(pane));
+    let own_name = targets
+        .notebook
+        .shown_session_name(session_id)
+        .unwrap_or_else(|| info.name.clone());
+    let title = moved_tab_title(focused_name, &own_name);
     // Drops the page only: the session is marked as leaving, so not ended. A
     // source window left empty closes itself, as after any last tab leaves.
     source.remove_session(session_id);
@@ -678,7 +747,6 @@ fn move_between_group_windows(
     group.stop_broadcast();
     group.add_session(
         session_id,
-        info.connection_id,
         &title,
         &info.protocol,
         &targets.notebook.connection_icon_for(info.connection_id),
@@ -717,6 +785,15 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
                 notebook.close_session(guest);
             }
         }
+    });
+
+    // A connected session asks before its tab or window closes, by the same
+    // rule and setting as a main-window tab (issue #505), read live.
+    let notebook_asks = handles.notebook.clone();
+    group.set_close_would_ask(move |session_id| {
+        notebook_asks
+            .upgrade()
+            .is_some_and(|notebook| notebook.close_would_ask(session_id))
     });
 
     let notebook_weight = handles.notebook.clone();
@@ -781,6 +858,9 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
     add(
         "copy",
         Box::new(move |group| {
+            if super::terminal_actions::clipboard_to_focused_text(group.window(), false) {
+                return;
+            }
             if let Some(notebook) = notebook_copy.upgrade()
                 && let Some(session_id) = group.selected_session()
                 && let Some(terminal) = notebook.get_terminal(session_id)
@@ -794,6 +874,9 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
     add(
         "paste",
         Box::new(move |group| {
+            if super::terminal_actions::clipboard_to_focused_text(group.window(), true) {
+                return;
+            }
             if let Some(notebook) = notebook_paste.upgrade()
                 && let Some(session_id) = group.selected_session()
                 && let Some(terminal) = notebook.get_terminal(session_id)
@@ -847,6 +930,32 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
         }),
     );
     install_group_window_tab_menu(group, handles);
+    // Copy Address and the Connection Details button follow this window's
+    // selected tab; the Copy submenu the tab menu shows targets the
+    // right-clicked tab's own connection. All of them toast here.
+    let group_connection = Rc::downgrade(group);
+    let notebook_for_copy = handles.notebook.clone();
+    let active_connection: Rc<dyn Fn() -> Option<Uuid>> = Rc::new(move || {
+        let session = group_connection.upgrade()?.selected_session()?;
+        notebook_for_copy
+            .upgrade()?
+            .get_session_info(session)
+            .map(|info| info.connection_id)
+    });
+    super::copy_field_actions::install_copy_actions(
+        group.window(),
+        handles.state.clone(),
+        Rc::new(crate::toast::ToastOverlay::from_overlay(
+            group.toast_overlay().clone(),
+        )),
+        Rc::clone(&active_connection),
+    );
+    group
+        .tab_bar()
+        .set_end_action_widget(Some(&super::connection_details::details_button(
+            handles.state.clone(),
+            active_connection,
+        )));
     // The theme picker acts on this window's selected tab, and by name only on
     // a tab this window hosts.
     let group_active = Rc::downgrade(group);
@@ -882,9 +991,10 @@ fn install_group_window_tab_menu(group: &Rc<SessionGroupWindow>, handles: &Detac
                 retitle: Rc::new(move |session, label| {
                     if let Some(group) = for_title.upgrade() {
                         group.set_session_title(session, label);
-                        // A bare relabel would drop the eye the notebook's own
-                        // tabs keep through a rename, so re-derive it from the
-                        // same state set the notebook reads.
+                        // The eye lives on the tab's indicator, which a relabel
+                        // leaves alone; it is re-derived here from the state set
+                        // the notebook reads, as after a move, so this tab
+                        // cannot drift from it.
                         if let Some(notebook) = notebook_for_title.upgrade() {
                             group.set_session_view_only(
                                 session,
@@ -1202,6 +1312,15 @@ fn wire_detached_window_callbacks(detached: &DetachedSessionWindow, handles: &De
         attach_session(&handles_attach, session_id);
     });
 
+    // A connected session asks before its window closes, by the same rule and
+    // setting as a tab (issue #505), read live from the notebook.
+    let notebook_asks = handles.notebook.clone();
+    detached.set_close_would_ask(move |session_id| {
+        notebook_asks
+            .upgrade()
+            .is_some_and(|notebook| notebook.close_would_ask(session_id))
+    });
+
     // The user closing the window ends the session, exactly as closing its tab
     // would. The registry entry goes away on idle, so it is not removed from
     // inside the window's own close handler.
@@ -1255,7 +1374,14 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
 
     let copy_action = gio::SimpleAction::new("copy", None);
     let notebook_copy = handles.notebook.clone();
+    let window_copy = window.downgrade();
     copy_action.connect_activate(move |_, _| {
+        if window_copy
+            .upgrade()
+            .is_some_and(|win| super::terminal_actions::clipboard_to_focused_text(&win, false))
+        {
+            return;
+        }
         // Embedded viewers keep their own copy handling on the widget, which
         // travelled into this window with the session.
         if let Some(notebook) = notebook_copy.upgrade()
@@ -1267,9 +1393,34 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
     });
     window.add_action(&copy_action);
 
+    // The same connection-level copy as the main window's tab menu, and its
+    // Connection Details button: the fixed session's connection is the only
+    // one this window can address.
+    let connection_id = detached.connection_id();
+    let active_connection: Rc<dyn Fn() -> Option<Uuid>> = Rc::new(move || Some(connection_id));
+    super::copy_field_actions::install_copy_actions(
+        &window,
+        handles.state.clone(),
+        Rc::new(crate::toast::ToastOverlay::from_overlay(
+            detached.toast_overlay().clone(),
+        )),
+        Rc::clone(&active_connection),
+    );
+    detached.pack_header_end(&super::connection_details::details_button(
+        handles.state.clone(),
+        active_connection,
+    ));
+
     let paste_action = gio::SimpleAction::new("paste", None);
     let notebook_paste = handles.notebook.clone();
+    let window_paste = window.downgrade();
     paste_action.connect_activate(move |_, _| {
+        if window_paste
+            .upgrade()
+            .is_some_and(|win| super::terminal_actions::clipboard_to_focused_text(&win, true))
+        {
+            return;
+        }
         if let Some(notebook) = notebook_paste.upgrade()
             && let Some(terminal) = notebook.get_terminal(session_id)
         {
@@ -1298,6 +1449,19 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
         if let Some(window) = window_close.upgrade()
             && super::terminal_actions::close_visible_dialog(&window)
         {
+            return;
+        }
+        // A connected session asks first: the window's own close request holds
+        // the close and asks, and the answer closes the window once.
+        if let Some(targets) = handles_close.upgrade()
+            && targets
+                .registry
+                .with_window(session_id, DetachedSessionWindow::close_would_ask)
+                == Some(true)
+        {
+            targets
+                .registry
+                .with_window(session_id, DetachedSessionWindow::request_close);
             return;
         }
         close_detached_session(&handles_close, session_id);
@@ -1654,9 +1818,18 @@ impl MainWindow {
 
 #[cfg(test)]
 mod tests {
+    use gtk4::gio;
+    use gtk4::prelude::*;
+    use libadwaita as adw;
     use rustconn_core::DetachVerdict;
+    use uuid::Uuid;
 
-    use super::{DETACH_TO_MONITOR_TYPE, moved_tab_title, session_id_from, verdict_explanation};
+    use super::{
+        DETACH_TO_MONITOR_TYPE, moved_tab_title, rederive_group_eye, session_id_from,
+        verdict_explanation,
+    };
+    use crate::session_group_window::SessionGroupWindow;
+    use crate::terminal::TerminalNotebook;
 
     #[test]
     fn a_moved_split_is_titled_after_its_focused_pane() {
@@ -1695,5 +1868,71 @@ mod tests {
     #[test]
     fn monitor_action_type_is_a_valid_variant_type() {
         assert!(gtk4::glib::VariantTy::new(DETACH_TO_MONITOR_TYPE).is_ok());
+    }
+
+    /// A session that moves into a group window while it is offline shows its
+    /// offline mark there at once. The group window hears of the offline state
+    /// only from connection events while the session is one of its tabs, and
+    /// forgets it when the tab leaves, so [`rederive_group_eye`] brings it
+    /// along: on a first move, and when the session comes back still offline.
+    /// One that comes back connected shows its View Only eye instead.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn a_session_entering_a_group_window_offline_shows_its_offline_mark() {
+        if adw::init().is_err() {
+            return;
+        }
+        let app = adw::Application::builder()
+            .application_id("io.github.totoshko88.RustConn.Test.GroupWindowOffline")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let _ = app.register(None::<&gio::Cancellable>);
+
+        let notebook = TerminalNotebook::new(false);
+        let (session, other) = (Uuid::from_u128(71), Uuid::from_u128(72));
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        notebook.add_embedded_session_tab(session, Uuid::from_u128(9), "s", "vnc", &content, None);
+        notebook.set_view_only_marker(session, true);
+        notebook.mark_tab_disconnected(session);
+        // The session's tab leaves the main window, as a move takes it.
+        notebook.park_session_tab(session);
+
+        let group = SessionGroupWindow::new(&app, "");
+        let enter = |id: Uuid| {
+            group.add_session(
+                id,
+                "s",
+                "vnc",
+                "",
+                &gtk4::Box::new(gtk4::Orientation::Vertical, 0),
+            );
+            rederive_group_eye(&notebook, &group, id);
+        };
+        // A second tab keeps the window open while the session is away.
+        enter(other);
+
+        enter(session);
+        assert_eq!(
+            group.session_indicator_kind(session).as_deref(),
+            Some("disconnected-mark"),
+            "a session that moves in offline must show its offline mark"
+        );
+
+        assert!(group.remove_session(session));
+        enter(session);
+        assert_eq!(
+            group.session_indicator_kind(session).as_deref(),
+            Some("disconnected-mark"),
+            "a session that comes back still offline must show its offline mark"
+        );
+
+        assert!(group.remove_session(session));
+        notebook.mark_tab_connected(session);
+        enter(session);
+        assert_eq!(
+            group.session_indicator_kind(session).as_deref(),
+            Some("bytes-icon"),
+            "a session that comes back connected must show its View Only eye"
+        );
     }
 }

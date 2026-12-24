@@ -6,11 +6,13 @@
 
 mod cli;
 mod cloud_login;
+mod component_spec;
 mod detection;
 mod exit_cause;
 pub mod freerdp;
 mod freerdp_version;
 pub mod icons;
+mod install_plan;
 mod kubernetes;
 mod mosh;
 mod rdp;
@@ -27,18 +29,24 @@ mod zerotrust;
 
 pub use cli::{format_command_message, format_connection_message};
 pub use cloud_login::{CloudLogin, expired_credentials_login};
+pub use component_spec::{
+    BW_CLI, Binary, COMPONENT_SPECS, ComponentSpec, ComponentStatus, InstallOption,
+    InstallPlatform, MissingClient, OP_CLI, PASS_CLI_CLI, PackageCommand, PackageManager, Probe,
+    component_spec, component_status, install_advice, is_unverified, missing_client,
+};
 pub use detection::{
     ClientDetectionResult, ClientInfo, FREERDP_WAYLAND_FIRST, FREERDP_X11_FIRST,
     ZeroTrustDetectionResult, available_vnc_viewers, detect_aws_cli, detect_azure_cli,
-    detect_boundary, detect_cloudflared, detect_gcloud_cli, detect_hoop, detect_kubectl,
-    detect_mosh, detect_oci_cli, detect_picocom, detect_quicssh, detect_rdp_client,
+    detect_boundary, detect_cloudflared, detect_component, detect_gcloud_cli, detect_hoop,
+    detect_kubectl, detect_mosh, detect_oci_cli, detect_picocom, detect_quicssh, detect_rdp_client,
     detect_spice_client, detect_ssh_client, detect_tailscale, detect_teleport,
     detect_telnet_client, detect_vnc_client, detect_vnc_viewer_name, detect_vnc_viewer_path,
     detect_waypipe, freerdp_launch_order, is_wayland_session, resolve_freerdp_client,
     resolve_vnc_viewer,
 };
 pub use exit_cause::{
-    STARTUP_FAILURE_WINDOW_SECS, ssh_exit_is_auth_failure, winrm_exit_is_auth_failure,
+    STARTUP_FAILURE_WINDOW_SECS, ssh_exit_is_auth_failure, telnet_exit_is_server_close,
+    winrm_exit_is_auth_failure,
 };
 pub use freerdp::{
     FreeRdpConfig, FreeRdpSizing, build_freerdp_args, contains_freerdp_secret_field,
@@ -55,6 +63,10 @@ pub use icons::{
     CloudProvider, PROTOCOL_TAB_CSS_CLASSES, ProviderIconCache, all_protocol_icons,
     detect_provider, get_protocol_color_rgb, get_protocol_icon, get_protocol_icon_by_name,
     get_protocol_tab_css_class, get_zero_trust_provider_icon,
+};
+pub use install_plan::{
+    HostArch, HostInfo, HostOs, InstallPlan, SandboxKind, install_plan,
+    package_manager_from_os_release,
 };
 pub use kubernetes::{
     KubeconfigContexts, KubernetesProtocol, read_kubeconfig_contexts, resolve_kubeconfig_path,

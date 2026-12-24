@@ -40,6 +40,10 @@ impl LogViewerDialog {
             .title(i18n("Session Logs"))
             .content_width(600)
             .content_height(500)
+            // AdwDialog warns on every allocation when it has a breakpoint and
+            // no minimum size of its own; a child's request does not count.
+            .width_request(360)
+            .height_request(294)
             .build();
 
         // Create UI components
@@ -188,7 +192,15 @@ impl LogViewerDialog {
             .selection_mode(gtk4::SelectionMode::Single)
             .css_classes(["boxed-list"])
             .build();
-        log_list.set_placeholder(Some(&Label::new(Some(&i18n("No log files found")))));
+        // The log list is the dialog's primary list, so its empty state is a
+        // status page (GNOME HIG), not the one-line label of the small lists.
+        let empty_page = adw::StatusPage::builder()
+            .icon_name("text-x-generic-symbolic")
+            .title(i18n("No log files found"))
+            .vexpand(true)
+            .build();
+        empty_page.add_css_class("compact");
+        log_list.set_placeholder(Some(&empty_page));
         list_scrolled.set_child(Some(&log_list));
 
         (log_list, list_scrolled)

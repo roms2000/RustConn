@@ -219,18 +219,6 @@ impl ScriptHost for GuiHost {
         let monitoring = Rc::clone(&self.monitoring);
         let split_view = Rc::clone(&self.runtime.split_view);
 
-        // `cluster=` is parsed by core but not implemented here. Say so instead of
-        // silently starting a plain session. shortcut: reject, implement via
-        // a cluster launcher if scripts ever need it.
-        if let Some(cluster) = cluster {
-            let message = format!("start: cluster=<name> is not supported (got `{cluster}`)");
-            glib::idle_add_local_once(move || {
-                engine.borrow_mut().finish(Some(message));
-                resume();
-            });
-            return;
-        }
-
         // Defer every engine mutation to the main loop: the engine holds its
         // `RefCell` borrow while this host method runs, so touching it here
         // panics with "RefCell already borrowed".
@@ -243,6 +231,28 @@ impl ScriptHost for GuiHost {
             });
             return;
         };
+
+        // `cluster=<name>`: the session's tab joins that cluster, as a tab
+        // opened from the Clusters dialog does. The connection need not be one
+        // of the cluster's members; the script names it explicitly.
+        if let Some(cluster) = cluster {
+            let (cluster_id, cluster_name) = match resolve_cluster(&state, cluster) {
+                ClusterLookup::Found(id, name) => (id, name),
+                lookup => {
+                    let message = if matches!(lookup, ClusterLookup::Busy) {
+                        format!("Could not read the cluster list for {cluster}, try again")
+                    } else {
+                        format!("Unknown cluster: {cluster}")
+                    };
+                    glib::idle_add_local_once(move || {
+                        engine.borrow_mut().finish(Some(message));
+                        resume();
+                    });
+                    return;
+                }
+            };
+            notebook.mark_cluster_pending(cluster_id, &cluster_name, connection_id, false);
+        }
 
         let observer = crate::window::types::SessionStartObserver::new(move |session_id| {
             glib::idle_add_local_once(move || {
@@ -753,6 +763,33 @@ fn resolve_connection_id(state: &SharedAppState, selector: &str) -> Option<Uuid>
         .map(|c| c.id)
 }
 
+/// The outcome of looking a cluster up by name or UUID.
+enum ClusterLookup {
+    Found(Uuid, String),
+    Unknown,
+    /// The state was borrowed elsewhere; the cluster may well exist.
+    Busy,
+}
+
+/// Resolves a cluster name or UUID to its id and name.
+fn resolve_cluster(state: &SharedAppState, selector: &str) -> ClusterLookup {
+    let Ok(state_ref) = state.try_borrow() else {
+        return ClusterLookup::Busy;
+    };
+    if let Ok(id) = Uuid::parse_str(selector)
+        && let Some(cluster) = state_ref.get_cluster(id)
+    {
+        return ClusterLookup::Found(cluster.id, cluster.name.clone());
+    }
+    state_ref
+        .get_all_clusters()
+        .into_iter()
+        .find(|c| c.name == selector)
+        .map_or(ClusterLookup::Unknown, |c| {
+            ClusterLookup::Found(c.id, c.name.clone())
+        })
+}
+
 /// Resolves a session name or UUID to a session id.
 fn session_id_from_ref(notebook: &SharedNotebook, selector: &str) -> Option<Uuid> {
     if let Ok(id) = Uuid::parse_str(selector) {
@@ -836,8 +873,9 @@ pub(crate) fn show_ask_dialog(
     default: Option<&str>,
     callback: impl FnOnce(Option<String>) + 'static,
 ) {
+    // `adw::prelude` re-exports `gtk4::prelude`; importing both is the unused
+    // import newer compilers warn about (issue #517).
     use adw::prelude::*;
-    use gtk4::prelude::*;
 
     let dialog = adw::AlertDialog::new(Some(prompt), subtitle);
 

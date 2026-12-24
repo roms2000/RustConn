@@ -30,6 +30,9 @@ pub(super) struct AddParams<'a> {
     pub user: Option<&'a str>,
     /// Read a password from stdin and store it in the secret backend.
     pub password_stdin: bool,
+    /// Print only the new connection's UUID on stdout; every other message
+    /// goes to stderr.
+    pub print_id: bool,
     pub key: Option<&'a Path>,
     pub auth_method: Option<&'a str>,
     pub device: Option<&'a str>,
@@ -55,6 +58,7 @@ pub(super) struct AddParams<'a> {
     pub boundary_target: Option<&'a str>,
     pub boundary_addr: Option<&'a str>,
     pub custom_command: Option<&'a str>,
+    pub keep_shell: Option<bool>,
     pub jump_host: Option<&'a str>,
     pub fallback_jump_hosts: &'a [String],
     pub keep_alive_interval: Option<u32>,
@@ -91,6 +95,7 @@ pub(super) struct AddParams<'a> {
     pub kdc_address: Option<&'a str>,
     pub rdp_no_dynamic_resolution: bool,
     pub rdp_smart_sizing: bool,
+    pub rdp_view_only: bool,
     pub keyboard_layout: Option<u32>,
     pub audio_redirect: bool,
     pub audio_mode: Option<&'a str>,
@@ -108,6 +113,8 @@ pub(super) struct AddParams<'a> {
     pub vnc_toolbar: Option<bool>,
     pub vnc_custom_arg: &'a [String],
     pub vnc_viewer: Option<&'a str>,
+    pub vnc_desktop_size: Option<&'a str>,
+    pub vnc_resolution: Option<&'a str>,
     // SPICE
     pub spice_tls: bool,
     pub spice_ca_cert: Option<&'a str>,
@@ -358,6 +365,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
     }
 
     if let Some(icon) = params.icon {
+        crate::util::check_icon(icon)?;
         connection.icon = Some(icon.to_string());
     }
 
@@ -535,6 +543,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
         || params.kdc_address.is_some()
         || params.rdp_no_dynamic_resolution
         || params.rdp_smart_sizing
+        || params.rdp_view_only
         || params.rdp_freerdp_client.is_some()
         || params.keyboard_layout.is_some()
         || params.audio_redirect
@@ -639,6 +648,11 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
         &mut connection,
         params.rdp_display_mode,
         params.rdp_resolution,
+    )?;
+    apply_vnc_size_options(
+        &mut connection,
+        params.vnc_desktop_size,
+        params.vnc_resolution,
     )?;
 
     // Apply Web-specific settings
@@ -746,9 +760,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
     // argument, so a case-insensitive match to an existing group shows the
     // group's real spelling.
     let group_feedback: Option<String> = if let Some(group_name) = params.group {
-        let mut groups = config_manager
-            .load_groups()
-            .map_err(|e| CliError::Config(format!("Failed to load groups: {e}")))?;
+        let (mut groups, loaded_groups) = crate::util::groups_to_edit(&config_manager)?;
         let groups_before = groups.len();
         let group_id = crate::util::find_or_create_group_id(&mut groups, group_name)?;
         let created = groups.len() > groups_before;
@@ -759,10 +771,11 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
             .find(|g| g.id == group_id)
             .map_or_else(|| group_name.to_string(), |g| g.name.clone());
         if created {
-            config_manager
-                .save_groups(&groups)
-                .map_err(|e| CliError::Config(format!("Failed to save groups: {e}")))?;
-            println!("Created group '{resolved_name}' with ID {group_id}");
+            loaded_groups.save(&config_manager, &groups)?;
+            inform(
+                params.print_id,
+                &format!("Created group '{resolved_name}' with ID {group_id}"),
+            );
         }
         connection.group_id = Some(group_id);
         let state = if created { "created" } else { "existing group" };
@@ -773,9 +786,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
         None
     };
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = crate::util::connections_to_edit(&config_manager)?;
 
     // Resolve --jump-host to a UUID by looking up existing connections
     if let Some(jump_host_ref) = params.jump_host {
@@ -868,9 +879,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
 
     connections.push(connection.clone());
 
-    config_manager
-        .save_connections(&connections)
-        .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+    loaded.save(&config_manager, &connections)?;
 
     // --password-stdin: read one line from stdin and store it in the secret
     // backend (the same vault path the GUI uses), then promote the connection's
@@ -878,7 +887,7 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
     // or argv. Done after the connection is saved so the backend keys and the
     // source promotion resolve against a persisted connection.
     if params.password_stdin {
-        store_password_from_stdin(config_path, &connection)?;
+        store_password_from_stdin(config_path, &connection, params.print_id)?;
     }
 
     let endpoint = match &connection.protocol_config {
@@ -891,15 +900,29 @@ pub(super) fn cmd_add(config_path: Option<&Path>, params: AddParams<'_>) -> Resu
         }
         _ => crate::util::display_endpoint(&connection),
     };
-    println!(
+    let added = format!(
         "Added connection '{}' ({} {endpoint}) with ID {}{}",
         connection.name,
         connection.protocol,
         connection.id,
         group_feedback.as_deref().unwrap_or("")
     );
+    inform(params.print_id, &added);
+    if params.print_id {
+        println!("{}", connection.id);
+    }
 
     Ok(())
+}
+
+/// Prints an informational line of `add`: on stdout, or on stderr under
+/// `--print-id`, where stdout carries nothing but the new connection's UUID.
+fn inform(print_id: bool, message: &str) {
+    if print_id {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
 }
 
 /// Refuses the SOCKS proxy settings of a Web connection that the GUI editor
@@ -957,6 +980,7 @@ pub(super) fn check_socks_password_variable(
 fn store_password_from_stdin(
     config_path: Option<&Path>,
     connection: &Connection,
+    print_id: bool,
 ) -> Result<(), CliError> {
     use std::io::BufRead;
 
@@ -970,6 +994,8 @@ fn store_password_from_stdin(
         .load_settings()
         .map_err(|e| CliError::Config(format!("Failed to load settings: {e}")))?;
 
+    let settings =
+        crate::commands::secret::settings_for_connection(&settings, connection, &groups)?;
     let backend_type = crate::commands::secret::resolve_backend_type(None, &settings)?;
     let (keys, keepass) =
         crate::commands::secret::vault_keys_and_keepass_key(connection, &groups, backend_type);
@@ -988,7 +1014,7 @@ fn store_password_from_stdin(
 
     let username_value = connection.username.clone().unwrap_or_default();
 
-    crate::commands::secret::store_connection_credentials_in_backend(
+    let stored = crate::commands::secret::store_connection_credentials_in_backend(
         &settings,
         backend_type,
         &keys,
@@ -997,9 +1023,13 @@ fn store_password_from_stdin(
         &username_value,
         password_value,
     )?;
+    inform(print_id, &stored);
 
     if crate::commands::secret::promote_password_source_to_vault(&config_manager, connection.id)? {
-        println!("Set password source to Vault for this connection.");
+        inform(
+            print_id,
+            "Set password source to Vault for this connection.",
+        );
     }
 
     Ok(())
@@ -1012,6 +1042,7 @@ fn store_password_from_stdin(
 fn store_password_from_stdin(
     _config_path: Option<&Path>,
     _connection: &Connection,
+    _print_id: bool,
 ) -> Result<(), CliError> {
     Err(CliError::Secret(
         "--password-stdin requires a build with the 'secret-management' feature".into(),
@@ -1337,6 +1368,7 @@ fn create_zerotrust_connection(name: &str, params: &AddParams<'_>) -> Result<Con
                 ZeroTrustProvider::Generic,
                 ZeroTrustProviderConfig::Generic(GenericZeroTrustConfig {
                     command_template: cmd.to_string(),
+                    keep_shell_open: params.keep_shell.unwrap_or(false),
                 }),
             );
             Ok(zt_connection(name, params, cfg))
@@ -1581,6 +1613,9 @@ pub(super) fn apply_rdp_fields(
     }
     if params.rdp_smart_sizing {
         cfg.smart_sizing = true;
+    }
+    if params.rdp_view_only {
+        cfg.view_only = true;
     }
     if let Some(client) = params.rdp_freerdp_client {
         cfg.freerdp_client_override = Some(client.to_string());
@@ -1854,6 +1889,60 @@ pub(super) fn apply_rdp_display_options(
         return Err(CliError::Config(
             "--rdp-display-mode custom needs --rdp-resolution WIDTHxHEIGHT".to_string(),
         ));
+    }
+
+    Ok(())
+}
+
+/// Applies `--vnc-desktop-size` and `--vnc-resolution` to a VNC connection.
+///
+/// Shared by `add` and `update`, like [`apply_rdp_display_options`]. A
+/// resolution on its own implies the fixed mode; an explicit mode still wins.
+///
+/// # Errors
+/// Returns [`CliError::Config`] if the resolution is not `WIDTHxHEIGHT` with two
+/// positive integers, if `fixed` has no resolution, or if either flag is given
+/// for a non-VNC connection.
+pub(super) fn apply_vnc_size_options(
+    connection: &mut rustconn_core::models::Connection,
+    desktop_size: Option<&str>,
+    resolution: Option<&str>,
+) -> Result<(), CliError> {
+    if desktop_size.is_none() && resolution.is_none() {
+        return Ok(());
+    }
+
+    let rustconn_core::models::ProtocolConfig::Vnc(ref mut cfg) = connection.protocol_config else {
+        return Err(CliError::Config(
+            "--vnc-desktop-size and --vnc-resolution apply only to VNC connections".to_string(),
+        ));
+    };
+
+    if let Some(text) = resolution {
+        let parsed = rustconn_core::models::Resolution::parse(text).ok_or_else(|| {
+            CliError::Config(format!(
+                "--vnc-resolution expects WIDTHxHEIGHT with positive values, got {text:?}"
+            ))
+        })?;
+        cfg.resolution = Some(parsed);
+        cfg.desktop_size = rustconn_core::models::VncDesktopSize::Fixed;
+    }
+
+    if let Some(name) = desktop_size {
+        cfg.desktop_size =
+            rustconn_core::models::VncDesktopSize::from_cli_name(name).ok_or_else(|| {
+                CliError::Config(format!("unknown --vnc-desktop-size value {name:?}"))
+            })?;
+    }
+
+    if cfg.desktop_size.uses_stored_resolution() && cfg.resolution.is_none() {
+        return Err(CliError::Config(
+            "--vnc-desktop-size fixed needs --vnc-resolution WIDTHxHEIGHT".to_string(),
+        ));
+    }
+    // A stored size that nothing reads is the "1920x1080 in every profile" trap.
+    if !cfg.desktop_size.uses_stored_resolution() {
+        cfg.resolution = None;
     }
 
     Ok(())

@@ -62,6 +62,18 @@ impl MainWindow {
             menu_button,
             header_title,
         ) = ui::create_header_bar();
+        let (show_quick_connect, show_search) = with_state(&state, |s| {
+            let ui = &s.settings().ui;
+            (ui.show_header_quick_connect, ui.show_header_search)
+        });
+        for (name, visible) in [
+            (HEADER_QUICK_CONNECT, show_quick_connect),
+            (HEADER_SEARCH, show_search),
+        ] {
+            if let Some(button) = find_named(header_bar.upcast_ref(), name) {
+                button.set_visible(visible);
+            }
+        }
 
         // Mirror the window title into the header bar's centre label so the
         // active connection name (issue #211) is visible there too, not only in
@@ -73,34 +85,26 @@ impl MainWindow {
             .build();
 
         // Create BusyStack that shows/hides the header bar spinner.
-        // GTK widgets are !Send, so we bridge via std::sync::mpsc channel.
-        // The BusyStack callback (Send+Sync) sends a bool, and a
-        // glib::idle_add_local receiver dispatches it on the main thread.
-        let (busy_tx, busy_rx) = std::sync::mpsc::channel::<bool>();
+        // GTK widgets are !Send, so we bridge via an async channel: the
+        // BusyStack callback (Send+Sync) sends a bool, and a future on the main
+        // loop applies it. Nothing wakes the loop while the app is idle.
+        let (busy_tx, busy_rx) = async_channel::unbounded::<bool>();
         let busy_stack = rustconn_core::BusyStack::new(move |busy| {
-            let _ = busy_tx.send(busy);
-            // Wake the main loop so it processes the message promptly
-            let ctx = glib::MainContext::ref_thread_default();
-            ctx.wakeup();
+            let _ = busy_tx.try_send(busy);
         });
         {
             let spinner = busy_spinner;
-            let rx = std::sync::Mutex::new(busy_rx);
-            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-                if let Ok(guard) = rx.lock() {
-                    // Drain all pending messages, apply the latest state
-                    let mut latest = None;
-                    while let Ok(busy) = guard.try_recv() {
-                        latest = Some(busy);
+            glib::spawn_future_local(async move {
+                while let Ok(mut busy) = busy_rx.recv().await {
+                    // Apply the latest state of everything already queued
+                    while let Ok(newer) = busy_rx.try_recv() {
+                        busy = newer;
                     }
-                    if let Some(busy) = latest {
-                        // The spinner animates whenever it is shown, on both
-                        // the libadwaita 1.6 and the 1.5 path — see
-                        // `crate::spinner`.
-                        spinner.set_visible(busy);
-                    }
+                    // The spinner animates whenever it is shown, on both
+                    // the libadwaita 1.6 and the 1.5 path — see
+                    // `crate::spinner`.
+                    spinner.set_visible(busy);
                 }
-                glib::ControlFlow::Continue
             });
         }
 
@@ -181,8 +185,8 @@ impl MainWindow {
         // Create terminal notebook for tab management (using adw::TabView)
         // Show Welcome tab only when the user hasn't disabled it AND no startup
         // action will immediately open a session (issue #232).
-        let show_welcome = if crate::has_cli_startup_override() {
-            // CLI --shell / --connect will open a session immediately
+        let show_welcome = if crate::launch::pending_opens_session() {
+            // The launch's --shell, --connect or file opens a session at once
             false
         } else {
             state
@@ -274,6 +278,8 @@ impl MainWindow {
             sidebar.set_smart_folders_visible(state_ref.settings().ui.show_smart_folders);
             terminal_notebook
                 .set_show_directional_close(state_ref.settings().ui.show_directional_tab_close);
+            terminal_notebook
+                .set_confirm_close_connected(state_ref.settings().ui.confirm_close_connected_tab);
         }
 
         // Set up callback for when SSH tabs are closed via TabView
@@ -393,8 +399,8 @@ impl MainWindow {
         }
 
         // The split pane headers draw the View Only eye of their own session,
-        // told from the same split title path that gives the tab title the
-        // focused session's eye. Held weakly for the same reason as above.
+        // told from the split title path whenever a split tab's title is
+        // re-derived. Held weakly for the same reason as above.
         {
             let bridges_weak = Rc::downgrade(&session_split_bridges);
             terminal_notebook.set_on_split_view_only(move |owner, view_only| {
@@ -540,6 +546,7 @@ impl MainWindow {
             terminal_notebook.set_on_terminal_mapped(move |session_id| {
                 if let Some(notebook) = notebook_for_mapped.upgrade() {
                     notebook.reconcile_reconnect_banner(session_id);
+                    notebook.rehome_connecting_card(session_id);
                 }
             });
         }
@@ -827,12 +834,17 @@ impl MainWindow {
         // action button opens Settings, where the user picks a working backend
         // in the Secrets section (#201).
         let secret_banner = crate::toast::plain_banner("");
+        //
+        // The button activates the banner's own action, which the verdict sets:
+        // `win.settings` for a fault, `win.unlock-default-backend` (the unlock
+        // dialog while the backend is locked) for the manual-unlock reminder. Only the first
+        // is dismissed on click; the second goes away when the unlock re-checks.
         secret_banner.set_button_label(Some(&crate::i18n::i18n("Open Settings")));
+        secret_banner.set_action_name(Some("win.settings"));
         secret_banner.connect_button_clicked(|banner| {
-            // The banner lives inside the window that owns the `win.settings`
-            // action; activating it from the banner opens Settings → Secrets.
-            let _ = gtk4::prelude::WidgetExt::activate_action(banner, "win.settings", None);
-            banner.set_revealed(false);
+            if banner.action_name().as_deref() == Some("win.settings") {
+                banner.set_revealed(false);
+            }
         });
         toolbar_view.add_top_bar(&secret_banner);
 
@@ -899,8 +911,8 @@ impl MainWindow {
         // Persistent banner shown while a `keepassxc-cli` run blocks on a
         // hardware-key touch (issue #350). GTK widgets are !Send, so the
         // worker-thread touch observer bridges to the main thread the same way
-        // BusyStack does: it sends a +1/-1 delta over an mpsc channel, and a
-        // glib::timeout_add_local drain tracks the in-flight count and reveals
+        // BusyStack does: it sends a +1/-1 delta over an async channel, and a
+        // future on the main loop tracks the in-flight count and reveals
         // the banner whenever it is above zero. Informational — no button.
         let touch_banner = crate::toast::plain_banner(&crate::i18n::i18n(
             "Touch your hardware key to unlock the password database",
@@ -910,26 +922,24 @@ impl MainWindow {
             // true = a touch-waiting run started, false = it ended. One run can
             // be challenged twice (open + save), and several may overlap, so we
             // net the deltas into a count rather than treating each as a toggle.
-            let (touch_tx, touch_rx) = std::sync::mpsc::channel::<bool>();
+            let (touch_tx, touch_rx) = async_channel::unbounded::<bool>();
             rustconn_core::secret::set_touch_observer(Some(std::sync::Arc::new(
                 BannerTouchObserver { tx: touch_tx },
             )));
             let banner = touch_banner.clone();
-            let rx = std::sync::Mutex::new(touch_rx);
-            let in_flight = std::cell::Cell::new(0_i32);
-            glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
-                if let Ok(guard) = rx.lock() {
-                    let mut count = in_flight.get();
-                    while let Ok(started) = guard.try_recv() {
+            glib::spawn_future_local(async move {
+                let mut count = 0_i32;
+                while let Ok(started) = touch_rx.recv().await {
+                    count += if started { 1 } else { -1 };
+                    // Net everything already queued before touching the widget
+                    while let Ok(started) = touch_rx.try_recv() {
                         count += if started { 1 } else { -1 };
                     }
                     // Deltas are matched one-to-one by the TouchGuard, but clamp
                     // defensively so a dropped message can never pin the banner on.
                     count = count.max(0);
-                    in_flight.set(count);
                     banner.set_revealed(count > 0);
                 }
-                glib::ControlFlow::Continue
             });
         }
 
@@ -976,6 +986,20 @@ impl MainWindow {
         // Fullscreen hides the header bar, the tab bar and the sidebar — the
         // banners stay — and brings the bars back on a top-edge hover, F10 or a tab
         // switch (issue #354). The sidebar then opens over the session.
+        // Placed before the fullscreen chrome takes `fullscreen_chrome`: the
+        // dock needs its rows (issue #606).
+        if let Some(dock) = tab_dock::TabDock::new(
+            &window,
+            &overlay_split_view,
+            terminal_notebook.tab_bar(),
+            terminal_notebook.widget(),
+            fullscreen_chrome.rows(),
+            &header_bar,
+        ) {
+            dock.install();
+        } else {
+            tracing::warn!("Header bar has no button boxes; tabs stay in their own row");
+        }
         fullscreen_header::install(
             &window,
             &toolbar_view,
@@ -1006,11 +1030,14 @@ impl MainWindow {
         // a second drag to continue (the reported jank). The content header
         // holds only session/window actions since 0.23 (the list actions moved
         // to the sidebar and the primary menu):
-        // - medium ≤ 820sp: collapse + hide the sidebar (F9-style) and hide the
-        //   two split buttons (`MEDIUM_HIDDEN`).
-        // - narrow ≤ 600sp: everything above, plus Settings and the Shell pill
-        //   (`NARROW_HIDDEN`), leaving the Sidebar toggle and the primary menu
-        //   beside the window controls. Both stay reachable from the menu.
+        // - medium ≤ 820sp: collapse + hide the sidebar (F9-style).
+        // - narrow ≤ 600sp: the same; the window is marked `.narrow`, which keeps
+        //   the tabs in their own row (`TabDock`) and the Shell button icon-only.
+        // - phone ≤ 480sp: the same, plus the two split buttons
+        //   (`PHONE_HIDDEN`); Settings and Shell stay (issue #606). The split
+        //   actions stay reachable from the tab menu.
+        // The merged compact row hides the split buttons itself (`TabDock`),
+        // through their box, so it does not fight these setters.
         // The sidebar is hidden (show-sidebar = false), not shown as an overlay,
         // when collapsed; F9 / the edge gesture still reveals it as an overlay.
         // Growing the window past a threshold restores the hidden setters.
@@ -1031,11 +1058,6 @@ impl MainWindow {
         if let Some(title) = title_widget.as_ref() {
             bp_medium.add_setter(title, "visible", Some(&hide_flag));
         }
-        for action in MEDIUM_HIDDEN {
-            if let Some(btn) = Self::header_button(&header_bar, action) {
-                bp_medium.add_setter(&btn, "visible", Some(&hide_flag));
-            }
-        }
         window.add_breakpoint(bp_medium);
 
         let bp_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -1049,32 +1071,57 @@ impl MainWindow {
         if let Some(title) = title_widget.as_ref() {
             bp_narrow.add_setter(title, "visible", Some(&hide_flag));
         }
-        for action in NARROW_HIDDEN {
+        window.add_breakpoint(bp_narrow.clone());
+        let bp_phone = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            480.0,
+            adw::LengthUnit::Sp,
+        ));
+        bp_phone.add_setter(&overlay_split_view, "collapsed", Some(&collapsed_val));
+        bp_phone.add_setter(&overlay_split_view, "pin-sidebar", Some(&hide_flag));
+        bp_phone.add_setter(&overlay_split_view, "show-sidebar", Some(&hide_flag));
+        if let Some(title) = title_widget.as_ref() {
+            bp_phone.add_setter(title, "visible", Some(&hide_flag));
+        }
+        for action in PHONE_HIDDEN {
             if let Some(btn) = Self::header_button(&header_bar, action) {
-                bp_narrow.add_setter(&btn, "visible", Some(&hide_flag));
+                bp_phone.add_setter(&btn, "visible", Some(&hide_flag));
             }
         }
-        // The Shell button stays at narrow width (removed from NARROW_HIDDEN),
-        // but its "Shell" text must give way to icon-only there. The label
-        // collapse lives in CSS keyed on `.compact`, which only engages when
-        // auto-compact is on — so mark the window `.narrow` on this breakpoint
-        // too, and CSS collapses `.shell-button-label` under either class. This
-        // is width-driven and independent of the compact preference (user
-        // request, 0.23.5 audit).
+        window.add_breakpoint(bp_phone.clone());
+        // `.narrow` marks both of the two narrowest tiers. Set from the current
+        // breakpoint rather than from each tier's apply/unapply: moving from
+        // one tier to the other would otherwise drop the class for a moment,
+        // and `TabDock` would merge the tabs into the header and split them
+        // again. The Shell button's "Shell" text collapses on `.narrow` (CSS)
+        // independently of the compact preference (user request, 0.23.5 audit).
         {
-            let win = window.clone();
-            bp_narrow.connect_apply(move |_| win.add_css_class("narrow"));
-            let win = window.clone();
-            bp_narrow.connect_unapply(move |_| win.remove_css_class("narrow"));
+            let narrow_tiers = [bp_narrow, bp_phone];
+            window.connect_current_breakpoint_notify(move |win| {
+                let narrow = win
+                    .current_breakpoint()
+                    .is_some_and(|bp| narrow_tiers.contains(&bp));
+                if narrow {
+                    win.add_css_class("narrow");
+                } else {
+                    win.remove_css_class("narrow");
+                }
+                // `.below-wide`: any tier applies (≤ 820sp). The merged compact
+                // row keeps the split buttons only above it (`TabDock`).
+                if win.current_breakpoint().is_some() {
+                    win.add_css_class("below-wide");
+                } else {
+                    win.remove_css_class("below-wide");
+                }
+            });
         }
-        window.add_breakpoint(bp_narrow);
 
-        // Pin the window's minimum width to the *measured* narrow-tier layout so
+        // Pin the window's minimum width to the *measured* phone-tier layout so
         // the window controls (min/max/close) are never clipped, regardless of
         // theme, font, locale or the compositor's decoration layout (#204).
         // Guessing this from button counts proved unreliable, so once the window
         // is mapped (and the window controls are realized) we temporarily hide
-        // exactly what the narrow tier hides, measure the real minimum width of
+        // exactly what the narrowest tier hides, measure the real minimum width of
         // the content, restore visibility, and set width-request to it. Runs
         // once. `AdwApplicationWindow` derives its minimum from width-request
         // when breakpoints are present, so this becomes the true floor.
@@ -1083,7 +1130,7 @@ impl MainWindow {
             if let Some(title) = header_bar.title_widget() {
                 widgets.push(title);
             }
-            for action in NARROW_HIDDEN {
+            for action in PHONE_HIDDEN {
                 if let Some(btn) = Self::header_button(&header_bar, action) {
                     widgets.push(btn.upcast());
                 }
@@ -1153,7 +1200,7 @@ impl MainWindow {
                         false,
                     );
                     // R3.2/4.4: record the end exactly once; skip if there is no
-                    // start entry and log a warning (R3.5). A failed borrow is
+                    // start entry (R3.5). A failed borrow is
                     // logged and does not interrupt the session (R3.4).
                     if let Some(entry_id) = history_entry_id {
                         if let Ok(mut state_mut) = state_ended.try_borrow_mut() {
@@ -1165,7 +1212,9 @@ impl MainWindow {
                             );
                         }
                     } else {
-                        tracing::warn!(
+                        // A browser opened through a tunnel is tracked without
+                        // a history entry, so this is an ordinary end.
+                        tracing::debug!(
                             %connection_id,
                             "External session ended without a history start entry; skipping record_connection_end"
                         );
@@ -1266,20 +1315,18 @@ impl MainWindow {
                     .unwrap_or_default()
             });
 
-            // The tab menu only needs to know whether the tab's connection is a
-            // saved one, to decide whether to offer Edit Connection…. Copy lives
-            // in the sidebar menu, so no copy entries are built here.
+            // The tab menu offers Edit Connection… and the Copy submenu for the
+            // tab's own saved connection. `None` (vs. an empty list) is what
+            // says the connection is not in the store.
             let state_weak = Rc::downgrade(&main_window.state);
             main_window
                 .terminal_notebook
                 .set_tab_connection_menu_provider(move |connection_id| {
-                    let Some(state) = state_weak.upgrade() else {
-                        return false;
-                    };
-                    let Ok(state_ref) = state.try_borrow() else {
-                        return false;
-                    };
-                    state_ref.get_connection(connection_id).is_some()
+                    let state = state_weak.upgrade()?;
+                    let state_ref = state.try_borrow().ok()?;
+                    state_ref
+                        .get_connection(connection_id)
+                        .map(copy_field_actions::copy_menu_entries)
                 });
             // The tab bar shows the connection's custom icon (an emoji or GTK
             // icon name from its settings) the way the sidebar row does; a
@@ -1311,6 +1358,36 @@ impl MainWindow {
                     state_ref
                         .get_connection(connection_id)
                         .map(|c| c.name.clone())
+                });
+
+            // The tab title format (issue #597): the setting, the folders the
+            // connection sits in and its resolved host. Read on every retitle,
+            // so a changed setting or a renamed folder shows at the next one
+            // (`detach_actions::retitle_open_tabs`); the host is only taken at
+            // a session's first title and after an in-place reconnect, which
+            // store it on the session (`TerminalSession::title_host`). A state
+            // held for writing answers `None`, and the tab keeps its label
+            // until then.
+            let state_weak = Rc::downgrade(&main_window.state);
+            main_window
+                .terminal_notebook
+                .set_tab_title_context_provider(move |connection_id| {
+                    let state = state_weak.upgrade()?;
+                    let Ok(state_ref) = state.try_borrow() else {
+                        tracing::debug!("tab title: state busy, label kept");
+                        return None;
+                    };
+                    let connection = state_ref.get_connection(connection_id)?;
+                    // ponytail: clones the group list per retitle, fine for a
+                    // few hundred folders; pass a borrowed slice if it grows.
+                    let groups = state_ref.list_groups_owned();
+                    let host = protocols::tab_title_host(&state_ref, connection);
+                    Some(rustconn_core::tab_title::TabTitleContext::for_connection(
+                        state_ref.settings().ui.tab_title_format,
+                        connection.group_id,
+                        &groups,
+                        Some(&host),
+                    ))
                 });
         }
 

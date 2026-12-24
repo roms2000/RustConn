@@ -49,21 +49,13 @@ pub fn show_batch_edit_dialog(
         return;
     }
 
-    let dialog = adw::Window::builder()
+    let dialog = adw::Dialog::builder()
         .title(i18n_f(
             "Edit {} Connections",
             &[&connection_ids.len().to_string()],
         ))
-        .transient_for(window)
-        .modal(true)
-        .default_width(480)
+        .content_width(480)
         .build();
-
-    // A separate top-level does not inherit the main window's CSS classes, so
-    // the macOS overrides have to be tagged here too or this dialog keeps the
-    // unscaled Adwaita font while the rest of the app is scaled up.
-    #[cfg(target_os = "macos")]
-    dialog.add_css_class("macos");
 
     let header = adw::HeaderBar::new();
     let cancel_btn = gtk4::Button::builder().label(i18n("Cancel")).build();
@@ -146,6 +138,7 @@ pub fn show_batch_edit_dialog(
         .title(i18n("Icon (emoji or GTK icon name, empty clears)"))
         .build();
     icon_row.add_prefix(&icon_check);
+    icon_row.add_suffix(&crate::dialogs::icon_picker::button(&icon_row));
     prefs_group.add(&icon_row);
 
     // Apply is enabled only when at least one field is checked
@@ -180,13 +173,15 @@ pub fn show_batch_edit_dialog(
     let toolbar_view = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header);
     toolbar_view.set_content(Some(&clamp));
-    dialog.set_content(Some(&toolbar_view));
+    dialog.set_child(Some(&toolbar_view));
 
     // Allow Enter to activate Apply (GNOME HIG: primary action accessible via keyboard)
     dialog.set_default_widget(Some(&apply_btn));
 
     let dialog_clone = dialog.clone();
-    cancel_btn.connect_clicked(move |_| dialog_clone.close());
+    cancel_btn.connect_clicked(move |_| {
+        dialog_clone.close();
+    });
 
     let state_clone = state.clone();
     let sidebar_clone = sidebar.clone();
@@ -220,6 +215,9 @@ pub fn show_batch_edit_dialog(
         let mut snapshot = Vec::new();
         let mut updated = 0usize;
         if let Ok(mut state_mut) = state_clone.try_borrow_mut() {
+            // A group change moves a connection under another jump host. The
+            // user's own edit is recorded as the known route (issue #515).
+            let route_before = state_mut.remembered_route_snapshot();
             for conn_id in &connection_ids {
                 let Some(original) = state_mut.get_connection(*conn_id).cloned() else {
                     continue;
@@ -252,6 +250,7 @@ pub fn show_batch_edit_dialog(
                     updated += usize::from(applied);
                 }
             }
+            state_mut.absorb_local_route_change(&route_before);
         }
 
         let toast =
@@ -263,6 +262,7 @@ pub fn show_batch_edit_dialog(
         let undo_sidebar = sidebar_clone.clone();
         toast.connect_button_clicked(move |_| {
             if let Ok(mut state_mut) = undo_state.try_borrow_mut() {
+                let route_before = state_mut.remembered_route_snapshot();
                 for original in &snapshot {
                     // Restore everything but the group, then move back through
                     // the path that also moves the Vault entry.
@@ -276,6 +276,7 @@ pub fn show_batch_edit_dialog(
                         let _ = state_mut.move_connection_to_group(original.id, original.group_id);
                     }
                 }
+                state_mut.absorb_local_route_change(&route_before);
             }
             MainWindow::reload_sidebar_preserving_state(&undo_state, &undo_sidebar);
         });
@@ -292,5 +293,5 @@ pub fn show_batch_edit_dialog(
         let _ = &parent_window;
     });
 
-    dialog.present();
+    dialog.present(Some(window));
 }

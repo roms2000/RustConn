@@ -1,6 +1,6 @@
 name: rustconn
 base: core26
-version: '0.26.9'
+version: '0.29.3'
 title: RustConn
 summary: Manage remote connections easily
 description: |
@@ -63,7 +63,7 @@ description: |
 grade: stable
 confinement: strict
 icon: rustconn/assets/icons/hicolor/256x256/apps/io.github.totoshko88.RustConn.png
-license: GPL-3.0-or-later
+license: GPL-3.0-or-later AND CC-BY-4.0
 # Store-listing links. snapd copies these into the built snap.yaml `links:`
 # block and the Snap Store shows them on the listing (Website, Source code,
 # Report a bug, Donations). Each field is a list because the metadata spec lets
@@ -107,11 +107,12 @@ platforms:
 # extension, so the snap is on core26 again (Ubuntu 26.04 LTS archive for
 # build-packages/stage-packages, GTK 4.24 + libadwaita 1.10 from the platform).
 #
-# libadwaita: the platform ships libadwaita 1.10, so the GUI is built WITH
-# `--features adw-1-8` (which implies adw-1-6 and adw-1-7), the same libadwaita
-# widget tier as the Flatpak: AdwSpinner, AdwToggleGroup, AdwShortcutsDialog and
-# friends. The Flatpak builds `adw-1-10,vte-0-84,gtk-4-24`; the snap does not
-# enable the vte and gtk rungs. The
+# libadwaita: the platform ships libadwaita 1.10, and the GUI is built with
+# `--features adw-1-8` (which implies adw-1-6 and adw-1-7): AdwSpinner,
+# AdwToggleGroup, AdwShortcutsDialog and friends. That is one rung below the
+# Flatpak, which builds `adw-1-10,vte-0-84,gtk-4-24`; the snap has the same
+# `vte-0-84` and no `gtk-4-*` rung. No RustConn code depends on `adw-1-10` or a
+# `gtk-4-*` feature for its behaviour yet, so both show the same widgets. The
 # default (no-feature) build keeps the 1.5 fallbacks for Ubuntu 24.04 deb/AppImage
 # targets; the snap simply no longer needs them.
 #
@@ -274,6 +275,7 @@ parts:
       # dependencies are satisfied. The SDK paths come first on
       # PKG_CONFIG_PATH, so the SDK copy wins. VTE for GTK4 is NOT in the SDK.
       - libgtk-4-dev
+      - libglib2.0-dev-bin
       - libadwaita-1-dev
       - libvte-2.91-gtk4-dev
       - libssl-dev
@@ -364,6 +366,9 @@ parts:
       # silently changed what the snap compiles with, and downloaded a second
       # toolchain to do it. Keep this in sync with rust-deps' --default-toolchain.
       export RUSTUP_TOOLCHAIN=1.95
+      # Fail the build, rather than ship without the Font Awesome icons, when
+      # glib-compile-resources is missing (rustconn/build.rs).
+      export RUSTCONN_REQUIRE_FONTAWESOME=1
       # Pin pango to a single source at link time (issue #198). The gnome
       # extension stages the gnome-core26-sdk's libpangoft2-1.0, but the build
       # also has the Ubuntu 26.04 libpango-1.0 in /usr/lib. On arm64 on core24
@@ -377,11 +382,12 @@ parts:
       SDK_LIB="${SNAPCRAFT_GNOME_SDK:-/snap/gnome-core26-sdk/current}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}"
       export RUSTFLAGS="-L native=${SDK_LIB} ${RUSTFLAGS:-}"
       # Single workspace build: the crate's default features plus adw-1-8 and
-      # vte-0-84, the same libadwaita/VTE tiers as packaging/flatpak, which
-      # builds `adw-1-10,vte-0-84,gtk-4-24` (the gnome-core26 platform provides
-      # libadwaita 1.10 and VTE 0.84; adw-1-8 implies adw-1-7 and adw-1-6,
-      # vte-0-84 implies vte-0-78). Global LTO via --config keeps the binary
-      # small (equivalent to the plugin's rust-use-global-lto).
+      # vte-0-84. That is the VTE tier of packaging/flatpak, which builds
+      # `adw-1-10,vte-0-84,gtk-4-24`, and one libadwaita rung below it (the
+      # gnome-core26 platform provides libadwaita 1.10 and VTE 0.84; adw-1-8
+      # implies adw-1-7 and adw-1-6, vte-0-84 implies vte-0-78). Global LTO via
+      # --config keeps the binary small (equivalent to the plugin's
+      # rust-use-global-lto).
       #
       # vte-0-84 is REQUIRED, not optional: it gates the OSC 133 shell
       # integration (prompt navigation + failed-command marker) added in 0.24.3,

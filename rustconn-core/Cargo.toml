@@ -48,6 +48,8 @@ data-encoding = "2.10"
 # fwknop SPA packet builder (AES-256-CBC + EVP_BytesToKey)
 aes = "0.9"
 cbc = { version = "0.2", features = ["block-padding"] }
+# Blowfish-CBC: Ásbrú-CM's cipher for the passwords in its config file.
+blowfish = "0.10"
 # The vncpasswd file format for the external TigerVNC viewer (`-passwd`): one
 # DES block under the fixed VNC key. Already in the lock file through
 # picky-krb, on the same `cipher` 0.5 as `aes` above.
@@ -55,8 +57,8 @@ des = "0.9"
 md-5 = "0.11"
 csv = "1"
 glob = "0.3"
-shell-words = "1"
-quick-xml = { version = "0.42", features = ["serialize"] }
+shell-words = { workspace = true }
+quick-xml = { version = "0.43", features = ["serialize"] }
 argon2 = { workspace = true }
 hostname = "0.4"
 slug = "0.1"
@@ -78,6 +80,14 @@ bzip2 = { workspace = true }
 # Comment kept on its own line: a trailing comment after a bare version string
 # is not parsed by manifest scanners (KiroGraph sec:cargo), which then skips the dep.
 ar = "0.9"
+# Decodes a `data.tar.zst` member of a .deb in process (cli_download::extract).
+# Already in Cargo.lock through `zip`, which turns the default features off;
+# matching it keeps the `legacy` and `zdict_builder` C code out of the build.
+zstd = { version = "0.14", default-features = false }
+# Decodes a `data.tar.xz` member of a .deb in process (cli_download::extract).
+# Pure Rust, already in Cargo.lock through `zip`, which enables std, encoder,
+# optimization and xz; the decoder needs only `std` and `xz`.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 # File system notifications for RDPDR directory change monitoring
 # Linux-only application, no macOS features needed
 # macos_fsevent is needed for macOS dev builds (fsevent_sys dependency)
@@ -92,7 +102,7 @@ notify = { version = "9.0", default-features = false, features = ["macos_fsevent
 # subscriber invites two subscribers in one process.
 tracing = { workspace = true }
 # Pure Rust VNC client for embedded VNC sessions
-vnc-rs = { version = "0.6", optional = true }
+vnc-rs = { version = "0.6.1", optional = true }
 # JPEG decoder for VNC Tight encoding (pure Rust, no C deps). Already present
 # transitively; re-exports zune_core so no second direct dependency is needed.
 zune-jpeg = { version = "0.5.15", optional = true }
@@ -103,48 +113,52 @@ zune-jpeg = { version = "0.5.15", optional = true }
 # meta crate is still 0.17 and pins the July stack (connector 0.10, dvc 0.8),
 # which has no graphics-pipeline flag in the early capabilities, no AVC444 and
 # no audio input. Keep the whole set on one release train — every crate below
-# shares ironrdp-core 0.3 / ironrdp-pdu 0.11 / ironrdp-dvc 0.10.
+# shares ironrdp-core 0.3.1 / ironrdp-pdu 0.12 / ironrdp-dvc 0.11.
 #
 # ON UPGRADE — re-check whether these are now usable upstream:
 #   * RAIL / RemoteApp (MS-RDPERP): RemoteApp still forces the external
 #     xfreerdp3 fallback.
 #   * Drive change notifications: needs ClientDriveNotifyChangeDirectoryResponse
 #     in ironrdp-rdpdr; inotify detection works, the response cannot be sent.
-ironrdp-connector = { version = "0.12", optional = true }
-ironrdp-session = { version = "0.13", optional = true }
-ironrdp-graphics = { version = "0.11", optional = true }
-ironrdp-pdu = { version = "0.11", optional = true }
-ironrdp-core = { version = "0.3", optional = true }
-ironrdp-svc = { version = "0.10", optional = true }
+ironrdp-connector = { version = "0.14", optional = true }
+ironrdp-session = { version = "0.15", optional = true }
+ironrdp-graphics = { version = "0.12", optional = true }
+ironrdp-pdu = { version = "0.12", optional = true }
+ironrdp-core = { version = "0.3.1", optional = true }
+ironrdp-svc = { version = "0.11", optional = true }
 # clipboard redirection
-ironrdp-cliprdr = { version = "0.9", optional = true }
+ironrdp-cliprdr = { version = "0.10", optional = true }
 # device/drive redirection (shared folders, printers)
-ironrdp-rdpdr = { version = "0.9", optional = true }
+ironrdp-rdpdr = { version = "0.10", optional = true }
 # dynamic virtual channels
-ironrdp-dvc = { version = "0.10", optional = true }
+ironrdp-dvc = { version = "0.11", optional = true }
 # dynamic resolution changes (MS-RDPEDISP)
-ironrdp-displaycontrol = { version = "0.10", optional = true }
+ironrdp-displaycontrol = { version = "0.12", optional = true }
 # audio output (MS-RDPEA)
-ironrdp-rdpsnd = { version = "0.11", optional = true }
+ironrdp-rdpsnd = { version = "0.12", optional = true }
 # microphone (MS-RDPEAI, AUDIO_INPUT channel)
-ironrdp-rdpeai = { version = "0.2", optional = true }
+ironrdp-rdpeai = { version = "0.4", optional = true }
 # echo DVC for RTT measurement (MS-RDPEECO)
-ironrdp-echo = { version = "0.6", optional = true }
-ironrdp-input = { version = "0.9", optional = true }
-ironrdp-tokio = { version = "0.12", features = ["reqwest-native-tls"], optional = true }
+ironrdp-echo = { version = "0.7", optional = true }
+ironrdp-input = { version = "0.10", optional = true }
+ironrdp-tokio = { version = "0.14", features = ["reqwest-native-tls"], optional = true }
 ironrdp-tls = { version = "0.3", features = ["native-tls"], optional = true }
 # `ironrdp_tls::upgrade` returns the server certificate as an `x509_cert::Certificate`;
 # we re-encode it to DER to compute the TOFU fingerprint. Same version already in the
 # tree via ironrdp-tls, kept as a direct dep so the type is nameable here.
 x509-cert = { version = "0.3", optional = true }
 # GFX pipeline (MS-RDPEGFX) with H.264/AVC420 and AVC444 decoding via OpenH264 dlopen
-ironrdp-egfx = { version = "0.5", features = ["openh264-libloading"], optional = true }
+ironrdp-egfx = { version = "0.6", features = ["openh264-libloading"], optional = true }
 # RD Gateway (MS-TSGU) — HTTPS tunneling for RDP through corporate gateways
 ironrdp-mstsgu = { version = "0.1", features = ["native-tls"], optional = true }
 # Pin native-tls to avoid Tlsv13 compile bug in 0.2.17
 native-tls = { workspace = true, optional = true }
 # `user` for `getuid`: the mc wrapper root must belong to this user (mc_ssh).
 nix = { workspace = true, features = ["fs", "net", "signal", "process", "user"] }
+# SCM_RIGHTS for the privileged bind helper: recvmsg hands back owned
+# descriptors, so the workspace's `unsafe_code = "deny"` holds. Already in the
+# tree through tempfile/xattr/zbus; only the `net` feature is new.
+rustix = { version = "1.1", features = ["net"] }
 # MPTCP (Multipath TCP) socket creation — safe API, no unsafe needed
 socket2 = { workspace = true }
 
@@ -224,6 +238,10 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 
 [[bench]]
 name = "search_bench"
+harness = false
+
+[[bench]]
+name = "store_bench"
 harness = false
 
 [lints]

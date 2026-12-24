@@ -29,8 +29,8 @@ use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 
 use super::protocols::{
-    resolve_globals_with_ask, ssh_tunnel_params_via_jump, start_gateway_probe_quiet,
-    substitute_variables,
+    dash_refusal_message, resolve_connection_target, resolve_globals_with_ask,
+    ssh_tunnel_params_via_jump, start_gateway_probe_quiet, substitute_variables,
 };
 use super::protocols_ssh::build_key_setup_launch;
 use super::types::SharedSidebar;
@@ -122,6 +122,9 @@ struct RunView {
     succeeded: Cell<usize>,
     failed: Cell<usize>,
     finished: Cell<usize>,
+    /// Whether this run already offered the pywinrm install prompt. Every
+    /// WinRM host fails on the same missing library, so one prompt per run.
+    pywinrm_prompted: Cell<bool>,
     /// Set when the user asked to close a running window: it closes once
     /// every host has stopped.
     close_when_done: Cell<bool>,
@@ -1003,6 +1006,10 @@ pub(super) fn open_dialog(
         .title(i18n("Run Local Script"))
         .content_width(820)
         .content_height(540)
+        // A dialog with a breakpoint needs its own minimum size (AdwDialog
+        // warns otherwise); a child's request does not count.
+        .width_request(360)
+        .height_request(294)
         .child(&toolbar)
         .build();
     // Below 500sp the host list folds behind the header toggle.
@@ -1031,6 +1038,7 @@ pub(super) fn open_dialog(
         succeeded: Cell::new(0),
         failed: Cell::new(0),
         finished: Cell::new(0),
+        pywinrm_prompted: Cell::new(false),
         close_when_done: Cell::new(false),
         folder_bar,
         folder_icon,
@@ -1464,23 +1472,16 @@ fn prepare_hosts(
     options: RunOptions,
     kind: ScriptKind,
 ) {
-    let lookups: Vec<(String, u16, Option<String>)> = {
+    // `None` for a missing connection and for a host or user name that starts
+    // with a dash: no `ssh -G` runs for it, and `build_hosts` does not start it.
+    let lookups: Vec<Option<(String, u16, Option<String>)>> = {
         let state_ref = state.borrow();
         ids.iter()
             .map(|id| {
                 let globals = resolve_globals_with_ask(state, *id);
-                state_ref.get_connection(*id).map_or_else(
-                    || (String::new(), 22, None),
-                    |conn| {
-                        (
-                            substitute_variables(&conn.host, &globals),
-                            conn.port,
-                            conn.username
-                                .as_ref()
-                                .map(|u| substitute_variables(u, &globals)),
-                        )
-                    },
-                )
+                let conn = state_ref.get_connection(*id)?;
+                resolve_connection_target(&conn.host, conn.username.as_deref(), &globals)
+                    .map(|(host, user)| (host, conn.port, user))
             })
             .collect()
     };
@@ -1491,12 +1492,14 @@ fn prepare_hosts(
         move || {
             lookups
                 .into_iter()
-                .map(|(host, port, user)| {
-                    rustconn_core::ssh_tunnel::ssh_config_declares_proxy(
-                        &host,
-                        port,
-                        user.as_deref(),
-                    )
+                .map(|lookup| {
+                    lookup.is_none_or(|(host, port, user)| {
+                        rustconn_core::ssh_tunnel::ssh_config_declares_proxy(
+                            &host,
+                            port,
+                            user.as_deref(),
+                        )
+                    })
                 })
                 .collect::<Vec<bool>>()
         },
@@ -1564,7 +1567,7 @@ fn build_hosts(
             winrm_transport(&state, &connection, password)
         } else {
             let groups = state.borrow().list_groups_owned();
-            let launch_info = build_key_setup_launch(
+            let Some(launch_info) = build_key_setup_launch(
                 &connection,
                 &state,
                 &groups,
@@ -1573,7 +1576,15 @@ fn build_hosts(
                 // Nobody watches a run: a bastion in a generated ProxyCommand
                 // must already be known, never accepted on first sight.
                 rustconn_core::ssh_tunnel::HopHostKeys::KnownOnly,
-            );
+            ) else {
+                // `None` only when the host or user name resolves to something
+                // ssh would read as an option. Said in the host's output, as a
+                // reason the run reports for any host it does not start.
+                append_output(&view, row, &dash_refusal_message());
+                write_host_output(&view, row);
+                record_outcome(&view, row, ScriptOutcome::NotStarted);
+                return glib::ControlFlow::Continue;
+            };
             Some(ScriptTransport::Ssh {
                 target: launch_info.target,
                 credentials: launch_info.credentials,
@@ -1788,12 +1799,31 @@ fn apply_event(view: &Rc<RunView>, event: ScriptEvent, row_of_host: &[usize]) {
             append_output(view, row_of_host[host], &i18n("[further output dropped]"));
         }
         ScriptEvent::NotStarted { host, reason } => {
+            if matches!(reason, LaunchError::PyWinRmNotInstalled) {
+                prompt_pywinrm_once(view);
+            }
             append_output(view, row_of_host[host], &launch_error_text(&reason));
         }
         ScriptEvent::Finished { host, outcome } => {
             write_host_output(view, row_of_host[host]);
             record_outcome(view, row_of_host[host], outcome);
         }
+    }
+}
+
+/// Offers the pywinrm install dialog once per run.
+///
+/// Every WinRM host of a PowerShell run fails on the same missing library,
+/// so the per-host rows keep their text and the prompt appears only for the
+/// first one. A dialog that cannot be shown (no window) leaves the rows as
+/// they were.
+fn prompt_pywinrm_once(view: &Rc<RunView>) {
+    if view.pywinrm_prompted.replace(true) {
+        return;
+    }
+    let parent: &gtk4::Widget = view.dialog.upcast_ref();
+    if !crate::dialogs::present_missing_client(parent, "pywinrm") {
+        tracing::debug!("the pywinrm prompt could not be shown; the row text stays");
     }
 }
 
@@ -1825,6 +1855,7 @@ fn reset_results(view: &RunView) {
     view.succeeded.set(0);
     view.failed.set(0);
     view.finished.set(0);
+    view.pywinrm_prompted.set(false);
     view.title.set_subtitle("");
     view.folder_bar.set_visible(false);
     view.folder_icon.set_icon_name(Some("folder-symbolic"));

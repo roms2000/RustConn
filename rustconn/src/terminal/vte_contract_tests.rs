@@ -221,6 +221,50 @@ fn fractional_scroll_position_is_kept() {
     );
 }
 
+/// The alternate screen has no scrollback: VTE's vertical adjustment spans
+/// exactly one page there, even when the normal screen holds history.
+///
+/// Wheel paging (`wheel_paging::has_no_scrollback`) trusts this as the second
+/// half of its gate, so it is pinned here: should a VTE ever keep the history
+/// reachable on the alternate screen, paging would silently never fire.
+#[test]
+#[ignore = "initialises GTK: needs a display and its own process"]
+fn the_alternate_screen_has_no_scrollback() {
+    use gtk4::prelude::{AdjustmentExt, GtkWindowExt, ScrollableExt};
+    if gtk4::init().is_err() {
+        return;
+    }
+    let terminal = super::Terminal::new();
+    let window = gtk4::Window::new();
+    window.set_child(Some(&terminal));
+    window.present();
+    terminal.set_size(80, 10);
+    for line in 0..40 {
+        terminal.feed(format!("line {line}\r\n").as_bytes());
+    }
+    let adjustment = terminal
+        .vadjustment()
+        .expect("VTE creates its own vertical adjustment");
+    assert!(
+        pump_until(|| adjustment.upper() - adjustment.page_size() >= 20.0),
+        "the normal screen keeps its history ({OPT_IN})"
+    );
+    terminal.feed(b"\x1b[?1049h\x1b[2J\x1b[Hfull-screen");
+    assert!(
+        pump_until(|| (adjustment.upper() - adjustment.page_size()).abs() < 0.5),
+        "on the alternate screen upper ({}) must equal page_size ({})",
+        adjustment.upper(),
+        adjustment.page_size()
+    );
+    terminal.feed(b"\x1b[?1049l");
+    // The page grows with the window's allocation, so the history left over
+    // is smaller than the 30 lines first scrolled off: ask only for some.
+    assert!(
+        pump_until(|| adjustment.upper() - adjustment.page_size() >= 5.0),
+        "leaving it brings the history back"
+    );
+}
+
 /// `cursor_position` and `text_range_format` address the same rows.
 ///
 /// Kept from the row-anchored transcript that the relay replaced: prompt
@@ -261,6 +305,82 @@ fn cursor_row_and_text_range_share_coordinates() {
         !bounded.contains("delta"),
         "the end row must bound the range: {bounded:?}"
     );
+}
+
+/// The screen prompts are matched on is found from the cursor, whatever
+/// happened to the rows above it.
+///
+/// Expect rules, the SSH auth-failure check and the script seed read
+/// [`super::screen_text`]. Rows from `0` and the scroll adjustment both missed
+/// the current output in each step below (measured on VTE 0.84.3, in a
+/// terminal that is never shown, as a background tab is): history past a
+/// screenful, `clear` dropping the scrollback, a reset that clears it, and the
+/// scrollback limit. The last step pins that a status line below the cursor
+/// is still read, as the whole grid was before.
+#[test]
+#[ignore = "initialises GTK: needs a display and its own process"]
+fn the_screen_text_follows_the_current_output() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let terminal = super::Terminal::new();
+    terminal.set_size(80, 24);
+    let last_line = |terminal: &super::Terminal| {
+        super::screen_text(terminal)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned())
+    };
+    let shows_prompt = |terminal: &super::Terminal, prompt: &str| {
+        terminal.feed(prompt.as_bytes());
+        pump_until(|| last_line(terminal).as_deref() == Some(prompt.trim()))
+    };
+
+    for line in 0..100 {
+        terminal.feed(format!("history {line}\r\n").as_bytes());
+    }
+    assert!(
+        shows_prompt(&terminal, "kept$ "),
+        "history past a screenful: {:?} ({OPT_IN})",
+        last_line(&terminal)
+    );
+
+    // `clear` as ncurses sends it for xterm-256color: E3 drops the scrollback.
+    terminal.feed(b"\x1b[H\x1b[2J\x1b[3J");
+    assert!(
+        shows_prompt(&terminal, "cleared$ "),
+        "after clear: {:?}",
+        last_line(&terminal)
+    );
+
+    // What a reconnect does with "keep history" off.
+    terminal.reset(true, true);
+    assert!(
+        shows_prompt(&terminal, "reset$ "),
+        "after a reset that clears the history: {:?}",
+        last_line(&terminal)
+    );
+
+    terminal.set_scrollback_lines(50);
+    for line in 0..400 {
+        terminal.feed(format!("flood {line}\r\n").as_bytes());
+    }
+    assert!(
+        shows_prompt(&terminal, "flooded$ "),
+        "past the scrollback limit: {:?}",
+        last_line(&terminal)
+    );
+
+    // On a cleared screen, a status line on the bottom row, then the cursor
+    // back up on a prompt.
+    terminal.feed(b"\x1b[H\x1b[2J\x1b[24;1H[status]\x1b[5;1Hstatus$ ");
+    assert!(
+        pump_until(|| last_line(&terminal).as_deref() == Some("[status]")),
+        "below the cursor: {:?}",
+        super::screen_text(&terminal)
+    );
+    assert!(super::screen_text(&terminal).contains("status$"));
 }
 
 /// Widening the terminal renumbers every row below a wrapped line.

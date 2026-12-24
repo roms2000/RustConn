@@ -624,16 +624,20 @@ fn page_tls_config(identity: &Identity) -> Result<rustls::ServerConfig, ShareQui
     ));
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|error| ShareQuicError::Tls(error.to_string()))?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| ShareQuicError::Tls(error.to_string()))?
-    .with_no_client_auth()
-    .with_cert_resolver(Arc::new(SingleCert(Arc::new(CertifiedKey::new(
-        chain,
-        signing_key,
-    )))));
+    // rustls 0.23.48 deprecates the ring provider because it has no
+    // post-quantum key exchange; the only non-deprecated one is aws-lc-rs,
+    // which this crate does not build. Session sharing is a LAN link to a peer
+    // that holds the same pairing code, so the classical suites are enough.
+    #[allow(deprecated, reason = "ring provider has no non-deprecated constructor")]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ShareQuicError::Tls(error.to_string()))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCert(Arc::new(CertifiedKey::new(
+            chain,
+            signing_key,
+        )))));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -1104,6 +1108,10 @@ fn percent_encode_token(input: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(
+    deprecated,
+    reason = "rustls 0.23.48 deprecates the ring provider; see the server config above"
+)]
 mod tests {
     use super::*;
 
@@ -1402,8 +1410,13 @@ mod tests {
             )])
             .build();
         let endpoint = wtransport::Endpoint::client(config).unwrap();
+        // A hang guard, not a speed bound: the whole debug-build QUIC/TLS
+        // handshake runs inside it on this one test thread, and a lost
+        // Initial packet is resent with a backoff that starts near 1 s and
+        // doubles. 5 s elapsed once under a full parallel `release.sh` run and
+        // never in isolation; a real hang still fails here.
         let result = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(30),
             endpoint.connect(format!(
                 "https://127.0.0.1:{}/?token=wrong",
                 server.udp_addr().port()

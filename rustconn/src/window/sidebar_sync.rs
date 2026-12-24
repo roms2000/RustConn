@@ -17,42 +17,7 @@ impl MainWindow {
 
     /// Updates the password vault button status in the sidebar based on current settings
     pub(super) fn update_keepass_button_status(&self) {
-        let state_ref = self.state.borrow();
-        let settings = state_ref.settings();
-        let backend = settings.secrets.preferred_backend;
-
-        // For libsecret, Bitwarden, 1Password, Pass, and Passbolt, always enabled (no database file needed)
-        // For KeePassXC/KdbxFile, check if enabled and database exists
-        let (enabled, database_exists) = match backend {
-            rustconn_core::config::SecretBackendType::LibSecret
-            | rustconn_core::config::SecretBackendType::MacOsKeychain
-            | rustconn_core::config::SecretBackendType::Bitwarden
-            | rustconn_core::config::SecretBackendType::OnePassword
-            | rustconn_core::config::SecretBackendType::Passbolt
-            | rustconn_core::config::SecretBackendType::Pass
-            | rustconn_core::config::SecretBackendType::ProtonPass
-            | rustconn_core::config::SecretBackendType::EncryptedFile => (true, true),
-            // Configured but unusable while locked — see the matching arm in
-            // `app::refresh_sidebar_secret_status`. The backend's own
-            // `is_available()` is its unlock state, so hardcoding "ready" here
-            // made the indicator disagree with the resolution chain.
-            rustconn_core::config::SecretBackendType::PortableEncryptedFile => {
-                (true, state_ref.portable_store_unlocked())
-            }
-            rustconn_core::config::SecretBackendType::KeePassXc
-            | rustconn_core::config::SecretBackendType::KdbxFile => {
-                let kdbx_enabled = settings.secrets.kdbx_enabled;
-                let db_exists = settings
-                    .secrets
-                    .kdbx_path
-                    .as_ref()
-                    .is_some_and(|p| p.exists());
-                (kdbx_enabled, db_exists)
-            }
-        };
-        drop(state_ref);
-
-        self.sidebar.update_keepass_status(enabled, database_exists);
+        crate::app::refresh_sidebar_secret_status(&self.state, &self.sidebar);
     }
 
     /// Public method to refresh KeePass button status (called after settings change)
@@ -79,6 +44,11 @@ impl MainWindow {
 
         let store = sidebar.store();
         store.remove_all();
+
+        // The rows are built first and handed to the store in one `splice`:
+        // each `append` emits its own `items-changed`, and every one of those
+        // runs the tree model, the selection model and the empty-state hook.
+        let mut items: Vec<ConnectionItem> = Vec::new();
 
         let state_ref = state.borrow();
 
@@ -108,8 +78,7 @@ impl MainWindow {
                 if !types::protocol_matches_filter(&protocol, &protocol_names) {
                     continue;
                 }
-                let item = sorting::build_connection_item(sidebar, conn, false);
-                store.append(&item);
+                items.push(sorting::build_connection_item(sidebar, conn, false));
             }
         } else {
             // Use cached search engine from sidebar (avoids per-keystroke allocation
@@ -141,10 +110,14 @@ impl MainWindow {
                     // Same builder as the tree rows, so the context menu sees the
                     // real state. `result.score` already orders the rows; the name
                     // stays untouched so Rename and Delete never see a prefix.
-                    let item = sorting::build_connection_item(sidebar, conn, false);
-                    store.append(&item);
+                    items.push(sorting::build_connection_item(sidebar, conn, false));
                 }
             }
+        }
+
+        // An empty result adds nothing: the store is already empty.
+        if !items.is_empty() {
+            store.splice(0, 0, &items);
         }
     }
 

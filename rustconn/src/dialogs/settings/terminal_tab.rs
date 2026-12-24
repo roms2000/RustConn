@@ -16,7 +16,7 @@ use crate::i18n::{i18n, i18n_f};
 )]
 pub fn create_terminal_page() -> (
     adw::PreferencesPage,
-    Entry,
+    gtk4::FontDialogButton,
     adw::SpinRow,
     adw::SpinRow,
     adw::ComboRow,
@@ -32,12 +32,15 @@ pub fn create_terminal_page() -> (
     adw::SwitchRow, // allow_osc52_clipboard
     adw::SwitchRow, // right_click_pastes
     adw::SwitchRow, // right_click_menu_when_captured
+    adw::SwitchRow, // disable_app_mouse_capture
+    adw::SwitchRow, // wheel_pages_on_alt_screen
     adw::SwitchRow, // show_scrollbar
     Entry,          // local_shell_command
     adw::SwitchRow, // close_on_clean_exit
     adw::SwitchRow, // option_is_meta (macOS)
     adw::SwitchRow, // keep_history_on_reconnect
     adw::SwitchRow, // confirm_multiline_paste
+    adw::SwitchRow, // builtin_compose (Linux)
 ) {
     let page = adw::PreferencesPage::builder()
         .title(i18n("Terminal"))
@@ -47,15 +50,20 @@ pub fn create_terminal_page() -> (
     // === Font Group ===
     let font_group = adw::PreferencesGroup::builder().title(i18n("Font")).build();
 
-    // Font family row - simplified title
-    let font_family_entry = Entry::builder()
-        .text("Monospace")
-        .hexpand(true)
+    // Font family row: the stock font button, which opens the GTK font
+    // chooser. A typed family name that matched no installed font used to fall
+    // back to another font without a word; the chooser lists only fonts that
+    // exist, and only monospaced ones, which is what a terminal grid needs.
+    let font_family_button = gtk4::FontDialogButton::builder()
+        .dialog(&monospace_font_dialog())
+        .level(gtk4::FontLevel::Family)
+        .use_font(true)
         .valign(gtk4::Align::Center)
         .build();
+    set_font_family(&font_family_button, "Monospace");
     let font_family_row = adw::ActionRow::builder().title(i18n("Family")).build();
-    font_family_row.add_suffix(&font_family_entry);
-    font_family_row.set_activatable_widget(Some(&font_family_entry));
+    font_family_row.add_suffix(&font_family_button);
+    font_family_row.set_activatable_widget(Some(&font_family_button));
     font_group.add(&font_family_row);
 
     // Font size row - simplified title
@@ -473,6 +481,29 @@ pub fn create_terminal_page() -> (
         .build();
     behavior_group.add(&right_click_menu_when_captured_row);
 
+    // Strip the DECSETs with which a program would capture the mouse, so
+    // selection, right-click and the wheel stay with the terminal. Opt-in:
+    // tmux with mouse on and clickable TUIs need the capture to work.
+    let disable_app_mouse_capture_row = adw::SwitchRow::builder()
+        .title(i18n("Apps cannot capture the mouse"))
+        .subtitle(i18n(
+            "Keep drag selection, right-click and scrolling with the terminal instead of the program",
+        ))
+        .build();
+    behavior_group.add(&disable_app_mouse_capture_row);
+
+    // Wheel → PageUp/PageDown on full-screen programs (agent TUIs whose
+    // interface scrolls on those keys). Off by default: a page per wheel step
+    // is too coarse for `less`, `man` or an editor, which scroll a few lines
+    // per step on arrow keys today.
+    let wheel_pages_on_alt_screen_row = adw::SwitchRow::builder()
+        .title(i18n("Wheel sends PageUp/PageDown"))
+        .subtitle(i18n(
+            "On full-screen programs, send page keys instead of arrow keys",
+        ))
+        .build();
+    behavior_group.add(&wheel_pages_on_alt_screen_row);
+
     // Confirm multi-line paste (pastejacking guard; issue #399)
     let confirm_multiline_paste_row = adw::SwitchRow::builder()
         .title(i18n("Confirm multi-line paste"))
@@ -503,6 +534,18 @@ pub fn create_terminal_page() -> (
     option_is_meta_row.set_visible(false);
     behavior_group.add(&option_is_meta_row);
 
+    // Linux: GTK composes dead keys itself (issue #486). Opt-in: it turns off
+    // IBus and Fcitx for the whole application. Hidden elsewhere: macOS composes
+    // through the Quartz module and the switch would do nothing there.
+    let builtin_compose_row = adw::SwitchRow::builder()
+        .title(i18n("Compose dead keys in RustConn"))
+        .subtitle(i18n(
+            "Use when dead keys do nothing in terminals. Turns off IBus and Fcitx in RustConn.",
+        ))
+        .build();
+    builtin_compose_row.set_visible(cfg!(target_os = "linux"));
+    behavior_group.add(&builtin_compose_row);
+
     page.add(&behavior_group);
 
     // === Local Shell Group ===
@@ -528,7 +571,7 @@ pub fn create_terminal_page() -> (
 
     (
         page,
-        font_family_entry,
+        font_family_button,
         font_size_spin,
         scrollback_spin,
         color_theme_dropdown,
@@ -544,12 +587,15 @@ pub fn create_terminal_page() -> (
         allow_osc52_clipboard_row,
         right_click_pastes_row,
         right_click_menu_when_captured_row,
+        disable_app_mouse_capture_row,
+        wheel_pages_on_alt_screen_row,
         show_scrollbar_row,
         local_shell_command_entry,
         close_on_clean_exit_row,
         option_is_meta_row,
         keep_history_on_reconnect_row,
         confirm_multiline_paste_row,
+        builtin_compose_row,
     )
 }
 
@@ -559,7 +605,7 @@ pub fn create_terminal_page() -> (
     reason = "function parameters mirror upstream API or struct fields 1:1; bundling into a struct only restates the field list"
 )]
 pub fn load_terminal_settings(
-    font_family_entry: &Entry,
+    font_family_button: &gtk4::FontDialogButton,
     font_size_spin: &adw::SpinRow,
     scrollback_spin: &adw::SpinRow,
     color_theme_dropdown: &adw::ComboRow,
@@ -575,15 +621,18 @@ pub fn load_terminal_settings(
     allow_osc52_clipboard_row: &adw::SwitchRow,
     right_click_pastes_row: &adw::SwitchRow,
     right_click_menu_when_captured_row: &adw::SwitchRow,
+    disable_app_mouse_capture_row: &adw::SwitchRow,
+    wheel_pages_on_alt_screen_row: &adw::SwitchRow,
     show_scrollbar_row: &adw::SwitchRow,
     local_shell_command_entry: &Entry,
     close_on_clean_exit_row: &adw::SwitchRow,
     option_is_meta_row: &adw::SwitchRow,
     keep_history_on_reconnect_row: &adw::SwitchRow,
     confirm_multiline_paste_row: &adw::SwitchRow,
+    builtin_compose_row: &adw::SwitchRow,
     settings: &TerminalSettings,
 ) {
-    font_family_entry.set_text(&settings.font_family);
+    set_font_family(font_family_button, &settings.font_family);
     font_size_spin.set_value(f64::from(settings.font_size));
     scrollback_spin.set_value(f64::from(settings.scrollback_lines));
 
@@ -624,12 +673,15 @@ pub fn load_terminal_settings(
     allow_osc52_clipboard_row.set_active(settings.allow_osc52_clipboard);
     right_click_pastes_row.set_active(settings.right_click_pastes);
     right_click_menu_when_captured_row.set_active(settings.right_click_menu_when_captured);
+    disable_app_mouse_capture_row.set_active(settings.disable_app_mouse_capture);
+    wheel_pages_on_alt_screen_row.set_active(settings.wheel_pages_on_alt_screen);
     show_scrollbar_row.set_active(settings.show_scrollbar);
     local_shell_command_entry.set_text(&settings.local_shell_command);
     close_on_clean_exit_row.set_active(settings.close_on_clean_exit);
     option_is_meta_row.set_active(settings.option_is_meta);
     keep_history_on_reconnect_row.set_active(settings.keep_history_on_reconnect);
     confirm_multiline_paste_row.set_active(settings.confirm_multiline_paste);
+    builtin_compose_row.set_active(settings.builtin_compose);
 }
 
 /// Sets the active toggle index.
@@ -716,7 +768,7 @@ fn get_active_toggle_index(button_box: &GtkBox) -> usize {
     reason = "function parameters mirror upstream API or struct fields 1:1; bundling into a struct only restates the field list"
 )]
 pub fn collect_terminal_settings(
-    font_family_entry: &Entry,
+    font_family_button: &gtk4::FontDialogButton,
     font_size_spin: &adw::SpinRow,
     scrollback_spin: &adw::SpinRow,
     color_theme_dropdown: &adw::ComboRow,
@@ -732,12 +784,15 @@ pub fn collect_terminal_settings(
     allow_osc52_clipboard_row: &adw::SwitchRow,
     right_click_pastes_row: &adw::SwitchRow,
     right_click_menu_when_captured_row: &adw::SwitchRow,
+    disable_app_mouse_capture_row: &adw::SwitchRow,
+    wheel_pages_on_alt_screen_row: &adw::SwitchRow,
     show_scrollbar_row: &adw::SwitchRow,
     local_shell_command_entry: &Entry,
     close_on_clean_exit_row: &adw::SwitchRow,
     option_is_meta_row: &adw::SwitchRow,
     keep_history_on_reconnect_row: &adw::SwitchRow,
     confirm_multiline_paste_row: &adw::SwitchRow,
+    builtin_compose_row: &adw::SwitchRow,
     // NOTE: log_timestamps lives in TerminalSettings but is displayed on the
     // Logging tab. The logging_tab `create_logging_page()` builds the switch,
     // and the close handler passes its value here. If the setting is ever moved
@@ -769,7 +824,10 @@ pub fn collect_terminal_settings(
         reason = "value range fits the target type and is non-negative by construction in this code path"
     )]
     TerminalSettings {
-        font_family: font_family_entry.text().to_string(),
+        font_family: font_family_button
+            .font_desc()
+            .and_then(|desc| desc.family().map(|family| family.to_string()))
+            .unwrap_or_else(|| "Monospace".to_string()),
         font_size: (font_size_spin.value() as u32).max(1),
         scrollback_lines: scrollback_spin.value() as u32,
         color_theme,
@@ -786,6 +844,8 @@ pub fn collect_terminal_settings(
         allow_osc52_clipboard: allow_osc52_clipboard_row.is_active(),
         right_click_pastes: right_click_pastes_row.is_active(),
         right_click_menu_when_captured: right_click_menu_when_captured_row.is_active(),
+        disable_app_mouse_capture: disable_app_mouse_capture_row.is_active(),
+        wheel_pages_on_alt_screen: wheel_pages_on_alt_screen_row.is_active(),
         show_scrollbar: show_scrollbar_row.is_active(),
         local_shell_command: local_shell_command_entry.text().trim().to_string(),
         keep_history_on_reconnect: keep_history_on_reconnect_row.is_active(),
@@ -793,6 +853,7 @@ pub fn collect_terminal_settings(
         close_on_clean_exit: close_on_clean_exit_row.is_active(),
         option_is_meta: option_is_meta_row.is_active(),
         confirm_multiline_paste: confirm_multiline_paste_row.is_active(),
+        builtin_compose: builtin_compose_row.is_active(),
     }
 }
 
@@ -980,8 +1041,9 @@ fn show_theme_editor(
 
     let scrolled = gtk4::ScrolledWindow::builder()
         .child(&content)
-        .min_content_width(420)
+        .min_content_width(280)
         .max_content_width(480)
+        .propagate_natural_width(true)
         .min_content_height(400)
         .max_content_height(500)
         .propagate_natural_height(true)
@@ -1029,4 +1091,31 @@ fn show_theme_editor(
     } else {
         dialog.present(gtk4::Widget::NONE);
     }
+}
+
+/// The font chooser behind the Family button: monospaced families only.
+fn monospace_font_dialog() -> gtk4::FontDialog {
+    let monospace = gtk4::CustomFilter::new(|item| {
+        if let Some(family) = item.downcast_ref::<gtk4::pango::FontFamily>() {
+            family.is_monospace()
+        } else if let Some(face) = item.downcast_ref::<gtk4::pango::FontFace>() {
+            face.family().is_monospace()
+        } else {
+            true
+        }
+    });
+    gtk4::FontDialog::builder()
+        .title(i18n("Terminal Font"))
+        .modal(true)
+        .filter(&monospace)
+        .build()
+}
+
+/// Shows `family` on the Family button. The family is set on its own rather
+/// than parsed as a Pango font string, so a name containing a word such as
+/// "Bold" or a number stays the family name.
+fn set_font_family(button: &gtk4::FontDialogButton, family: &str) {
+    let mut desc = gtk4::pango::FontDescription::new();
+    desc.set_family(family);
+    button.set_font_desc(&desc);
 }

@@ -22,20 +22,27 @@
 // these methods become methods on the tab and the notebook keeps only the ones
 // that are genuinely about the collection. Do that before splitting another file
 // off; a fourth module would move lines without moving the problem.
+pub(crate) mod builtin_compose;
 mod callbacks;
 mod child_env;
 mod child_teardown;
 mod cluster;
 mod config;
+mod connecting;
+mod ctrl_d_close;
 mod detach;
+mod established;
+mod failure_tab;
 pub use detach::{DetachMonitor, DetachPresentation};
 pub use output_start::ConnectionOutput;
 pub use split_title::title_session;
 mod failed_marker;
 pub mod file_drop;
 pub mod highlight_overlay;
+mod im_focus;
 mod link_open;
 mod mark_registry;
+pub mod mouse_capture;
 mod notebook_output;
 pub mod osc52;
 mod output_start;
@@ -62,6 +69,7 @@ pub mod termprops;
 mod types;
 #[cfg(test)]
 mod vte_contract_tests;
+pub mod wheel_paging;
 
 pub(crate) use tab_transfer::{
     accept_tab_drops, claim_tab_drop, clamp_drop_position, drag_single_tab, new_window_view,
@@ -70,16 +78,21 @@ pub(crate) use tab_transfer::{
 
 pub(crate) use child_env::ChildCleanup;
 use child_env::{build_child_env, filter_program_is_runnable, reap_child, watch_child_exit};
+pub(crate) use failure_tab::{ConnectionFailure, failure_target};
+pub(crate) use im_focus::keep_input_method_focused;
 use notebook_output::grid_size;
 #[cfg(test)]
 use notebook_output::read_connection_output;
 pub(crate) use shortcuts::tab_view_shortcuts_for_passthrough;
+pub(crate) use split_close::connected_close_dialog;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
+pub(crate) use tab_labels::{TabIndicatorState, apply_tab_indicator};
 pub(crate) use tab_menu_hosted::HostedTabs;
+pub(crate) use terminal_ops::screen_text;
 
 use gtk4::prelude::*;
 use gtk4::{Box as GtkBox, Orientation, Widget, gio, glib};
@@ -241,6 +254,9 @@ pub struct TerminalNotebook {
     tab_bar: adw::TabBar,
     /// The adw::TabOverview for grid view of all tabs
     tab_overview: adw::TabOverview,
+    /// The buttons at the end of the tab bar: whatever the window adds with
+    /// [`Self::prepend_tab_bar_action`], then Tab Overview.
+    tab_bar_actions: GtkBox,
     /// Map of session IDs to their TabPage
     sessions: Rc<RefCell<HashMap<Uuid, adw::TabPage>>>,
     /// Callback for when a page is closed (session_id, connection_id)
@@ -341,6 +357,11 @@ pub struct TerminalNotebook {
     /// falls back to when its entry is left empty on a connection tab. Wired by
     /// the window, which owns the connection data, like `tab_connection_menu`.
     tab_connection_name: Rc<RefCell<Option<tab_menu::TabConnectionNameProvider>>>,
+    /// Resolves what the tab title format needs about a connection — the
+    /// format, the connection's folders and its host (issue #597). Wired by the
+    /// window, which owns the connection data and the settings; `None` keeps
+    /// the session's own label.
+    tab_title_context: split_title::TabTitleContextProvider,
     /// Whether keyboard passthrough is on; mirrors `win.toggle-passthrough`.
     keyboard_passthrough: Rc<std::cell::Cell<bool>>,
     /// Whether to automatically capture system shortcuts (Alt+Tab, Super)
@@ -384,6 +405,13 @@ pub struct TerminalNotebook {
     /// must consult; it is broader than `reconnect_shown`, which only tracks
     /// tabs that actually got a banner.
     disconnected_sessions: Rc<RefCell<HashSet<Uuid>>>,
+    /// When Ctrl+D was last pressed in any tab of this notebook, for the
+    /// Ctrl+D close's fallback (see [`ctrl_d_close`]).
+    ctrl_d_guard: Rc<std::cell::Cell<ctrl_d_close::CtrlDGuard>>,
+    /// Sessions that have really connected, as opposed to ones whose attempt is
+    /// still running. Closing an established tab ends a session, so it is the
+    /// only kind that is worth a question (issue #505).
+    established_sessions: Rc<RefCell<established::EstablishedSessions>>,
     /// Whether an in-place reconnect keeps the previous session's scrollback
     /// (`TerminalSettings::keep_history_on_reconnect`, issue #253).
     keep_history_on_reconnect: Rc<std::cell::Cell<bool>>,
@@ -404,6 +432,17 @@ pub struct TerminalNotebook {
     /// [`output_start`] for why the row is located by content rather than read
     /// when the banner is fed. A session with no entry counts from row 0.
     cursor_row_base: Rc<RefCell<HashMap<Uuid, output_start::OutputStart>>>,
+    /// The reconnect rule fed below a session's kept scrollback, as
+    /// [`reconnect_rule_line`] spells it, from the last reconnect that kept it.
+    ///
+    /// Read when the reconnect re-arms the Expect rules, which then match only
+    /// below it: the kept scrollback can still show the prompt the previous
+    /// process answered, and a rule matching that would type its response
+    /// before the new process asks for it.
+    kept_history_rules: Rc<RefCell<HashMap<Uuid, String>>>,
+    /// The tab saying why a connection could not start, one per connection
+    /// (issue #520). Not a session: see [`failure_tab`].
+    failure_tabs: Rc<RefCell<HashMap<Uuid, adw::TabPage>>>,
     /// OSC 133 prompt marks per session (shell-integration-osc133 spec).
     ///
     /// Populated by [`termprops::connect_shell_integration`] from the remote
@@ -431,8 +470,8 @@ pub struct TerminalNotebook {
     /// (issue #421); see `set_on_session_relabelled`.
     on_session_relabelled: split_title::SessionRelabelHook,
     /// Told which displayed sessions of a split tab are View Only whenever its
-    /// title is re-derived, so the split pane headers draw the same eye the
-    /// tab title does; see `set_on_split_view_only`.
+    /// title is re-derived, so each split pane header draws the eye of its own
+    /// session; see `set_on_split_view_only`.
     on_split_view_only: split_title::SplitViewOnlyHook,
     /// Told after a split tab's title source changes, so the header subtitle
     /// follows the focused pane (issue #421); see `set_on_split_title_changed`.
@@ -461,6 +500,9 @@ pub struct TerminalNotebook {
     /// displaying. They are `Rc` so the delivery loop can clone the list and
     /// release its borrow before calling anything.
     output_observers: Rc<RefCell<HashMap<Uuid, Vec<Rc<dyn Fn(&[u8])>>>>>,
+    /// The "Connecting to …" card of each connection tab, up until the client
+    /// prints something. Made with the tab and kept across reconnects.
+    connecting_cards: Rc<RefCell<HashMap<Uuid, Rc<crate::connecting_overlay::ConnectingOverlay>>>>,
     /// Output filter (postpend command) argv for sessions that configured one.
     ///
     /// Registered by the protocol launcher before it spawns, and read by
@@ -512,9 +554,15 @@ pub struct TerminalNotebook {
     script_recording: Rc<RefCell<Option<script_recorder::ActiveScriptRecording>>>,
     /// Sessions whose output is being shared read-only; drives the tab menu.
     shared_sessions: Rc<RefCell<HashSet<Uuid>>>,
-    /// Sessions in View Only; the tab's eye marker is derived from this set
-    /// rather than from the title text, so a rebuilt title keeps the eye.
+    /// Sessions in View Only. The eye on the tab's indicator icon and on the
+    /// split pane headers is derived from this set, so a rebuilt tab keeps it.
     view_only_sessions: Rc<RefCell<HashSet<Uuid>>>,
+    /// Transient command-result markers (icon name + tooltip) per session.
+    /// One of the states the `indicator-icon` slot shows, read only by
+    /// `refresh_tab_indicator`, which owns the slot's priority order. Kept
+    /// only while the session has a tab page: the close-page handler drops it
+    /// with the page.
+    notification_indicators: Rc<RefCell<HashMap<Uuid, (String, String)>>>,
     /// Shared script section for terminal context menus. One live model shared
     /// by every terminal, rebuilt when recording starts or stops so the single
     /// item's label can flip between Record and Stop.
@@ -620,6 +668,9 @@ pub struct TerminalNotebook {
     /// Settings changes it. Read at menu-build time, so a change takes effect on
     /// the next right-click without rebuilding the notebook.
     show_directional_close: Rc<std::cell::Cell<bool>>,
+    /// Whether closing a connected tab asks first (`ui.confirm_close_connected_tab`,
+    /// issue #505). Read when a tab is closed, so a change applies at once.
+    confirm_close_connected: Rc<std::cell::Cell<bool>>,
 }
 
 /// A VTE terminal with no PTY and no input, for read-only views.
@@ -682,7 +733,9 @@ impl TerminalNotebook {
         overview_button.set_action_name(Some("win.tab-overview"));
         overview_button
             .update_property(&[gtk4::accessible::Property::Label(&i18n("Tab Overview"))]);
-        tab_bar.set_end_action_widget(Some(&overview_button));
+        let tab_bar_actions = GtkBox::new(Orientation::Horizontal, 0);
+        tab_bar_actions.append(&overview_button);
+        tab_bar.set_end_action_widget(Some(&tab_bar_actions));
 
         // Only add TabBar to container - TabView is hidden but still manages tabs
         container.append(&tab_bar);
@@ -703,6 +756,7 @@ impl TerminalNotebook {
             tab_view,
             tab_bar,
             tab_overview,
+            tab_bar_actions,
             sessions: Rc::new(RefCell::new(HashMap::new())),
             on_page_closed: Rc::new(RefCell::new(None)),
             on_session_shown: Rc::new(RefCell::new(None)),
@@ -728,6 +782,7 @@ impl TerminalNotebook {
             tab_connection_menu: Rc::new(RefCell::new(None)),
             connection_icon: Rc::new(RefCell::new(None)),
             tab_connection_name: Rc::new(RefCell::new(None)),
+            tab_title_context: Rc::new(RefCell::new(None)),
             keyboard_passthrough: Rc::new(std::cell::Cell::new(false)),
             auto_capture_shortcuts: Rc::new(std::cell::Cell::new(true)),
             focused_viewer: Rc::new(RefCell::new(None)),
@@ -738,9 +793,17 @@ impl TerminalNotebook {
             vte_reconnect_items: Rc::new(RefCell::new(HashMap::new())),
             on_terminal_mapped: Rc::new(RefCell::new(None)),
             disconnected_sessions: Rc::new(RefCell::new(HashSet::new())),
+            ctrl_d_guard: Rc::new(std::cell::Cell::new(ctrl_d_close::CtrlDGuard::held(
+                Instant::now(),
+            ))),
+            established_sessions: Rc::new(
+                RefCell::new(established::EstablishedSessions::default()),
+            ),
             keep_history_on_reconnect: Rc::new(std::cell::Cell::new(true)),
             max_scrollback_on_reconnect: Rc::new(std::cell::Cell::new(None)),
             cursor_row_base: Rc::new(RefCell::new(HashMap::new())),
+            kept_history_rules: Rc::new(RefCell::new(HashMap::new())),
+            failure_tabs: Rc::new(RefCell::new(HashMap::new())),
             mark_registries: Rc::new(RefCell::new(HashMap::new())),
             failed_markers: Rc::new(RefCell::new(HashMap::new())),
             session_cwd: Rc::new(RefCell::new(HashMap::new())),
@@ -750,6 +813,7 @@ impl TerminalNotebook {
             on_split_title_changed: Rc::new(RefCell::new(None)),
             pty_relays: Rc::new(RefCell::new(HashMap::new())),
             output_observers: Rc::new(RefCell::new(HashMap::new())),
+            connecting_cards: Rc::new(RefCell::new(HashMap::new())),
             output_filters: Rc::new(RefCell::new(HashMap::new())),
             commit_forwarded: Rc::new(RefCell::new(HashSet::new())),
             pty_size_timers: Rc::new(RefCell::new(HashMap::new())),
@@ -762,6 +826,7 @@ impl TerminalNotebook {
             script_recording: Rc::new(RefCell::new(None)),
             shared_sessions: Rc::new(RefCell::new(HashSet::new())),
             view_only_sessions: Rc::new(RefCell::new(HashSet::new())),
+            notification_indicators: Rc::new(RefCell::new(HashMap::new())),
             script_menu_section: Rc::new(gio::Menu::new()),
             highlight_overlays: Rc::new(RefCell::new(HashMap::new())),
             session_themes: Rc::new(RefCell::new(HashMap::new())),
@@ -788,11 +853,13 @@ impl TerminalNotebook {
             child_exited_handlers: Rc::new(RefCell::new(HashMap::new())),
             show_welcome: Rc::new(std::cell::Cell::new(show_welcome)),
             show_directional_close: Rc::new(std::cell::Cell::new(false)),
+            confirm_close_connected: Rc::new(std::cell::Cell::new(true)),
         };
 
         term_notebook.setup_tab_view_signals();
         term_notebook.setup_tab_context_menu();
         term_notebook.setup_tab_overview_cleanup();
+        term_notebook.attach_tab_bar_ctrl_d();
         // The section starts empty; without this first fill, the Record Script
         // item that would change the state is itself never shown.
         term_notebook.rebuild_script_menu_section();
@@ -827,18 +894,24 @@ impl TerminalNotebook {
         let child_exited_on_close = Rc::clone(&self.child_exited_handlers);
         let show_welcome_on_close = self.show_welcome.clone();
         let disconnected_on_close = Rc::clone(&self.disconnected_sessions);
+        let established_on_close = Rc::clone(&self.established_sessions);
+        let confirm_close_on_close = Rc::clone(&self.confirm_close_connected);
         let reconnect_shown_on_close = Rc::clone(&self.reconnect_shown);
         let cloud_login_offers_on_close = Rc::clone(&self.cloud_login_offers);
         let vte_reconnect_items_on_close = Rc::clone(&self.vte_reconnect_items);
         let poll_tokens_on_close = Rc::clone(&self.poll_cancel_tokens);
         let cursor_row_base_on_close = Rc::clone(&self.cursor_row_base);
+        let kept_history_rules_on_close = Rc::clone(&self.kept_history_rules);
+        let failure_tabs_on_close = Rc::clone(&self.failure_tabs);
         let mark_registries_on_close = Rc::clone(&self.mark_registries);
         let failed_markers_on_close = Rc::clone(&self.failed_markers);
         let session_cwd_on_close = Rc::clone(&self.session_cwd);
         let split_tab_titles_on_close = Rc::clone(&self.split_tab_titles);
         let view_only_on_close = Rc::clone(&self.view_only_sessions);
+        let notifications_on_close = Rc::clone(&self.notification_indicators);
         let pty_relays_on_close = Rc::clone(&self.pty_relays);
         let output_observers_on_close = Rc::clone(&self.output_observers);
+        let connecting_cards_on_close = Rc::clone(&self.connecting_cards);
         let output_filters_on_close = Rc::clone(&self.output_filters);
         let commit_forwarded_on_close = Rc::clone(&self.commit_forwarded);
         let pty_size_timers_on_close = Rc::clone(&self.pty_size_timers);
@@ -898,6 +971,9 @@ impl TerminalNotebook {
             if is_parked {
                 sessions.borrow_mut().remove(&session_id);
                 tab_containers.borrow_mut().remove(&session_id);
+                // A command notification belongs to the page and goes with it,
+                // so a tab restored later shows only the lasting states.
+                notifications_on_close.borrow_mut().remove(&session_id);
                 view.close_page_finish(page, true);
                 // Parking the *last* tab leaves the content area empty, which
                 // only detaching can do — a split guest's owner tab always
@@ -919,6 +995,29 @@ impl TerminalNotebook {
                     == detach::SplitCloseDecision::Ask
                 {
                     split_close_on_close.present_single(page, session_id, &members);
+                    return glib::Propagation::Stop;
+                }
+
+                // A connected tab asks before its session ends (issue #505).
+                // Nothing has been torn down yet: the question comes before the
+                // split cleanup, the sidebar count and the child's kill below.
+                let is_local = session_info
+                    .borrow()
+                    .get(&session_id)
+                    .is_some_and(|info| info.protocol == LOCAL_SHELL_PROTOCOL);
+                let liveness = detach::liveness_of(
+                    established_on_close.borrow().contains(session_id),
+                    disconnected_on_close.borrow().contains(&session_id),
+                );
+                if detach::close_confirmation_decision(
+                    confirm_close_on_close.get(),
+                    intent,
+                    liveness,
+                    is_local,
+                    detach::SplitCloseDecision::Close,
+                ) == detach::CloseConfirmation::Ask
+                {
+                    split_close_on_close.present_connected(page, session_id);
                     return glib::Propagation::Stop;
                 }
             }
@@ -996,6 +1095,7 @@ impl TerminalNotebook {
 
                 session_info.borrow_mut().remove(&session_id);
                 disconnected_on_close.borrow_mut().remove(&session_id);
+                established_on_close.borrow_mut().clear(session_id);
                 // `close_tab` clears these two itself, but a tab closed from its
                 // own close button, or a session ended from a detached or
                 // cluster window through `close_session`, reaches only this
@@ -1011,15 +1111,18 @@ impl TerminalNotebook {
                     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 cursor_row_base_on_close.borrow_mut().remove(&session_id);
+                kept_history_rules_on_close.borrow_mut().remove(&session_id);
                 mark_registries_on_close.borrow_mut().remove(&session_id);
                 failed_markers_on_close.borrow_mut().remove(&session_id);
                 session_cwd_on_close.borrow_mut().remove(&session_id);
                 split_tab_titles_on_close.borrow_mut().remove(&session_id);
-                // The View Only state ends with the session. Every close —
-                // a tab's own button, `close_tab`, `close_session` for a split
-                // guest or a detached window — reaches this handler; a detach
-                // or a move into a split does not, so the eye survives those.
+                // The View Only state and a command notification end with the
+                // session. Every close — a tab's own button, `close_tab`,
+                // `close_session` for a split guest or a detached window —
+                // reaches this handler; a detach or a move into a split takes
+                // the parked branch above, so the eye survives those.
                 view_only_on_close.borrow_mut().remove(&session_id);
+                notifications_on_close.borrow_mut().remove(&session_id);
 
                 // A recording running against this session cannot outlive it:
                 // write the steps out rather than dropping them on the floor.
@@ -1045,6 +1148,7 @@ impl TerminalNotebook {
                 }
                 drop(pty_relays_on_close.borrow_mut().remove(&session_id));
                 output_observers_on_close.borrow_mut().remove(&session_id);
+                connecting_cards_on_close.borrow_mut().remove(&session_id);
                 output_filters_on_close.borrow_mut().remove(&session_id);
                 commit_forwarded_on_close.borrow_mut().remove(&session_id);
                 auto_reconnect_on_close.borrow_mut().remove(&session_id);
@@ -1080,6 +1184,12 @@ impl TerminalNotebook {
                 if let Some(ref callback) = *on_session_ended.borrow() {
                     callback(session_id);
                 }
+            }
+
+            // A connection's failure tab holds no session, so it reaches only
+            // this line.
+            if session_id.is_nil() {
+                failure_tabs_on_close.borrow_mut().retain(|_, p| p != page);
             }
 
             // Confirm close
@@ -1174,6 +1284,7 @@ impl TerminalNotebook {
         self.reconnect_shown.borrow_mut().remove(&session_id);
         self.cloud_login_offers.borrow_mut().remove(&session_id);
         self.disconnected_sessions.borrow_mut().remove(&session_id);
+        self.clear_session_established(session_id);
         // Cancel any background polling (auto-reconnect, host check) for this session
         self.cancel_poll(session_id);
         // A parked session — a split guest or a detached window — has no tab
@@ -1222,6 +1333,12 @@ impl TerminalNotebook {
     /// right-click; no rebuild needed.
     pub fn set_show_directional_close(&self, enabled: bool) {
         self.show_directional_close.set(enabled);
+    }
+
+    /// Updates whether closing a connected tab asks first. Applies to the next
+    /// close; no rebuild needed.
+    pub fn set_confirm_close_connected(&self, enabled: bool) {
+        self.confirm_close_connected.set(enabled);
     }
 
     /// Gets the terminal widget for a session
@@ -1465,12 +1582,17 @@ impl TerminalNotebook {
 
     /// Returns the TabBar.
     ///
-    /// Outside fullscreen it is the first child of [`widget`](Self::widget);
-    /// the window's fullscreen chrome moves it under the header bar while the
-    /// window is fullscreen and back again afterwards (issue #354).
+    /// Normally the first child of [`widget`](Self::widget); the main
+    /// window's `TabDock` moves it into the header bar in compact mode and in
+    /// fullscreen, and back again afterwards (issues #354, #606).
     #[must_use]
     pub fn tab_bar(&self) -> &adw::TabBar {
         &self.tab_bar
+    }
+
+    /// Puts `widget` at the end of the tab bar, before the Tab Overview button.
+    pub(crate) fn prepend_tab_bar_action(&self, widget: &impl IsA<Widget>) {
+        self.tab_bar_actions.prepend(widget);
     }
 
     /// Returns the global split session colors map (session_id → color_index).
@@ -1613,12 +1735,25 @@ impl Default for TerminalNotebook {
 /// output stay visually apart (issue #253). The returned string contains VTE
 /// escape sequences and is meant for `Terminal::feed`, not for display.
 fn reconnect_separator(label: &str) -> String {
-    format!("\r\n\x1b[2m── {label} ──\x1b[0m\r\n")
+    format!("\r\n\x1b[2m{}\x1b[0m\r\n", reconnect_rule_line(label))
+}
+
+/// The separator's rule as the terminal shows it, without its line breaks and
+/// attributes: the line a re-armed Expect session matches below.
+fn reconnect_rule_line(label: &str) -> String {
+    format!("── {label} ──")
 }
 
 #[cfg(test)]
 mod reconnect_separator_tests {
-    use super::reconnect_separator;
+    use super::{reconnect_rule_line, reconnect_separator};
+
+    #[test]
+    fn the_rule_line_is_what_the_separator_draws() {
+        let label = "Reconnected at 2026-08-02 14:33:07";
+        let drawn = rustconn_core::session::strip_ansi_escapes(&reconnect_separator(label));
+        assert_eq!(drawn.trim(), reconnect_rule_line(label));
+    }
 
     #[test]
     fn separator_opens_and_closes_its_own_line() {

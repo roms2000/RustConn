@@ -13,14 +13,124 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Helper to run the CLI with given arguments
+///
+/// Without `config_dir` the run gets an empty configuration directory of its
+/// own, so it reads nothing of the user's either.
 fn run_cli(args: &[&str], config_dir: Option<&std::path::Path>) -> Output {
+    let output = if let Some(dir) = config_dir {
+        cli_command(args, dir).output()
+    } else {
+        let scratch = TempDir::new().expect("Failed to create temp dir");
+        cli_command(args, scratch.path()).output()
+    };
+    output.expect("Failed to execute CLI")
+}
+
+/// Runs the CLI with `input` on its stdin.
+fn run_cli_with_stdin(args: &[&str], config_dir: &std::path::Path, input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = cli_command(args, config_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn CLI");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("CLI output")
+}
+
+/// The CLI with `args`, kept away from the user's keyring and RustConn data.
+///
+/// Every test starts the CLI through here, which
+/// `the_cli_is_started_only_through_cli_command` holds. `config_dir` is the
+/// configuration directory, and the process gets a home of its own under it,
+/// so what the CLI writes outside the configuration (the encrypted credential
+/// file and its machine key) stays in the test's temporary directory too.
+///
+/// A configuration that names no secret backend gets the platform default, the
+/// system keyring. On macOS that is the user's login Keychain: the
+/// `add --password-stdin` test stored a real item there, and the Keychain asks
+/// again for every newly built binary, so a later run waited at a permission
+/// dialog until someone answered it. So a configuration that selects the
+/// keyring is switched to the encrypted file before the CLI starts, and a
+/// `--backend` naming the keyring fails the test. The session bus address names
+/// a socket that does not exist, which keeps the Secret Service out of reach on
+/// Linux whatever the CLI selects.
+fn cli_command(args: &[&str], config_dir: &std::path::Path) -> Command {
+    assert!(
+        !names_the_keyring(args),
+        "{args:?}: a test must not use the system keyring backend"
+    );
+    keep_secrets_off_the_keyring(config_dir);
+
+    let home = isolated_home(config_dir);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustconn-cli"));
+    cmd.args(args)
+        .env("RUSTCONN_CONFIG_DIR", config_dir)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", home.join("no-session-bus").display()),
+        )
+        // A `RUST_LOG` left in the developer's shell overrides `-v`/`-q` and
+        // turns on log lines the tests assert are absent (a release run in a
+        // terminal that had `RUST_LOG=rustconn=debug` exported failed
+        // `export_sums_up_what_it_skipped`).
+        .env_remove("RUST_LOG");
+    cmd
+}
 
-    if let Some(dir) = config_dir {
-        cmd.env("RUSTCONN_CONFIG_DIR", dir);
+/// Switches the settings in `config_dir` to the encrypted file when they
+/// select the system keyring, as the platform default does.
+fn keep_secrets_off_the_keyring(config_dir: &std::path::Path) {
+    use rustconn_core::config::{ConfigManager, SecretBackendType};
+
+    let manager = ConfigManager::with_config_dir(config_dir.to_path_buf());
+    let mut settings = manager.load_settings().expect("load the test's settings");
+    if matches!(
+        settings.secrets.preferred_backend,
+        SecretBackendType::LibSecret | SecretBackendType::MacOsKeychain
+    ) {
+        settings.secrets.preferred_backend = SecretBackendType::EncryptedFile;
+        manager
+            .save_settings(&settings)
+            .expect("save the test's settings");
     }
+}
 
-    cmd.args(args).output().expect("Failed to execute CLI")
+/// Whether `args` select the system keyring with `--backend` or `-b`.
+fn names_the_keyring(args: &[&str]) -> bool {
+    let keyring = |value: &str| {
+        value.eq_ignore_ascii_case("keyring") || value.eq_ignore_ascii_case("libsecret")
+    };
+    args.iter().enumerate().any(|(i, arg)| match *arg {
+        "--backend" | "-b" => args.get(i + 1).copied().is_some_and(keyring),
+        _ => arg.strip_prefix("--backend=").is_some_and(keyring),
+    })
+}
+
+/// The home directory `cli_command` gives the CLI.
+fn isolated_home(config_dir: &std::path::Path) -> std::path::PathBuf {
+    config_dir.join("home")
+}
+
+/// The CLI's data directory under [`isolated_home`], where the encrypted
+/// credential file lives: `dirs::data_dir()` of that home.
+fn isolated_data_dir(config_dir: &std::path::Path) -> std::path::PathBuf {
+    let home = isolated_home(config_dir);
+    if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else {
+        home.join(".local").join("share")
+    }
 }
 
 /// Helper to get stdout as string
@@ -31,6 +141,20 @@ fn stdout_str(output: &Output) -> String {
 /// Helper to get stderr as string
 fn stderr_str(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+/// The binary is named in one place, `cli_command`. A test that started it any
+/// other way would get the platform's secret backend, the system keyring, and
+/// on macOS wait at a Keychain dialog instead of failing.
+#[test]
+fn the_cli_is_started_only_through_cli_command() {
+    let source = include_str!("integration_tests.rs");
+    let binary = concat!("CARGO_BIN_EXE", "_rustconn-cli");
+    assert_eq!(
+        source.matches(binary).count(),
+        1,
+        "start the CLI with cli_command(), which keeps it off the system keyring"
+    );
 }
 
 // ============================================================================
@@ -1195,6 +1319,43 @@ fn add_group_reports_created_then_existing_with_id() {
     );
 }
 
+/// `add --print-id` puts the new connection's UUID, and nothing else, on
+/// stdout; the group feedback and the sentence go to stderr.
+#[test]
+fn add_print_id_prints_only_the_id_that_show_reports() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let out = run_cli(
+        &[
+            "add",
+            "--name",
+            "scripted",
+            "--host",
+            "scripted.example.com",
+            "--group",
+            "Fresh",
+            "--print-id",
+        ],
+        Some(dir),
+    );
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    let stdout = stdout_str(&out);
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout:?}");
+    assert!(stdout.ends_with('\n'), "stdout: {stdout:?}");
+    let id = stdout.trim_end();
+    uuid::Uuid::parse_str(id).expect("stdout is a UUID");
+    assert_eq!(show_json(dir, "scripted")["id"], id);
+    let stderr = stderr_str(&out);
+    assert!(stderr.contains("Created group 'Fresh'"), "{stderr}");
+    assert!(stderr.contains("Added connection 'scripted'"), "{stderr}");
+
+    let both = run_cli(&["add", "--from-file", "-", "--print-id"], Some(dir));
+    assert!(
+        !both.status.success(),
+        "--print-id with --from-file was accepted"
+    );
+}
+
 /// #5 — `add --provider aws_ssm` accepts an EC2 instance ID in --host and
 /// rejects a plain hostname before the connection is written.
 #[test]
@@ -1362,24 +1523,7 @@ fn bulk_add_doc_example(kind: &str) -> String {
 
 /// Runs `add --from-file -` with `input` on stdin.
 fn run_add_from_stdin(input: &str, config_dir: &std::path::Path) -> Output {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustconn-cli"))
-        .env("RUSTCONN_CONFIG_DIR", config_dir)
-        .args(["add", "--from-file", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CLI");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("write stdin");
-    child.wait_with_output().expect("CLI output")
+    run_cli_with_stdin(&["add", "--from-file", "-"], config_dir, input)
 }
 
 /// The documented examples add all four connections: no ids or timestamps,
@@ -1509,39 +1653,27 @@ fn add_from_file_reassigns_a_colliding_id() {
 
 /// #3 — `--password-stdin` never echoes the password, regardless of build. On a
 /// build without `secret-management` it fails before writing anything and names
-/// the feature; on a build with it, the password is stored (keyring permitting)
-/// and still never appears in the output.
+/// the feature; on a build with it, the password is stored and still never
+/// appears in the output. It is stored in the encrypted file that `cli_command`
+/// puts in place of the system keyring, under the test's own home.
 #[test]
 fn add_password_stdin_never_echoes_the_secret() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let config_dir = temp_dir.path();
 
     let secret = "sup3r-s3cret-value";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rustconn-cli"))
-        .env("RUSTCONN_CONFIG_DIR", config_dir)
-        .args([
+    let output = run_cli_with_stdin(
+        &[
             "add",
             "--name",
             "pw1",
             "--host",
             "pw.example.com",
             "--password-stdin",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn CLI");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(format!("{secret}\n").as_bytes())
-        .expect("write password");
-    let output = child.wait_with_output().expect("wait CLI");
+        ],
+        config_dir,
+        &format!("{secret}\n"),
+    );
 
     let combined = format!("{}{}", stdout_str(&output), stderr_str(&output));
     assert!(
@@ -1550,9 +1682,32 @@ fn add_password_stdin_never_echoes_the_secret() {
     );
 
     if cfg!(feature = "secret-management") {
-        // With a backend the add succeeds (or fails only because the test
-        // environment has no Secret Service); either way the secret stays out
-        // of the output, which is asserted above.
+        assert!(
+            output.status.success(),
+            "the password must be stored. stderr: {}",
+            stderr_str(&output)
+        );
+        let store = isolated_data_dir(config_dir)
+            .join("rustconn")
+            .join("credentials.enc");
+        let stored = std::fs::read_to_string(&store)
+            .unwrap_or_else(|e| panic!("no credential file at {}: {e}", store.display()));
+        assert!(
+            !stored.contains(secret),
+            "the file must hold ciphertext only"
+        );
+
+        let get = run_cli(&["secret", "get", "pw1"], Some(config_dir));
+        let get_out = format!("{}{}", stdout_str(&get), stderr_str(&get));
+        assert!(
+            get.status.success(),
+            "secret get must find it. Got: {get_out}"
+        );
+        assert!(get_out.contains("********"), "Got: {get_out}");
+        assert!(
+            !get_out.contains(secret),
+            "secret get must not print the password. Got: {get_out}"
+        );
     } else {
         assert!(
             !output.status.success(),
@@ -1695,6 +1850,291 @@ fn test_import_mremoteng_xml() {
         stdout_str(&output).contains("Connections imported: 1"),
         "Got: {}",
         stdout_str(&output)
+    );
+}
+
+/// SecureCRT names each group after its folder alone, so `SiteA/Routers` and
+/// `SiteB/Routers` are two groups called `Routers`. Both must be saved, each
+/// session in its own one; a second import of the same tree adds no group.
+#[test]
+fn import_secure_crt_keeps_same_named_folders_apart() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_dir = temp_dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let sessions = temp_dir.path().join("Sessions");
+    for (site, host) in [("SiteA", "r1"), ("SiteB", "r2")] {
+        let folder = sessions.join(site).join("Routers");
+        std::fs::create_dir_all(&folder).expect("session folder");
+        std::fs::write(
+            folder.join(format!("{host}.ini")),
+            format!(
+                "S:\"Protocol Name\"=SSH2\nS:\"Hostname\"={host}.example.com\n\
+                 D:\"[SSH2] Port\"=00000016\n"
+            ),
+        )
+        .expect("write session");
+    }
+    let import = || {
+        let output = run_cli(
+            &[
+                "import",
+                "-f",
+                "secure-crt",
+                sessions.to_str().expect("utf8"),
+            ],
+            Some(config_dir.as_path()),
+        );
+        assert!(output.status.success(), "stderr: {}", stderr_str(&output));
+        stdout_str(&output)
+    };
+
+    let first = import();
+    assert!(first.contains("New groups added: 4"), "Got: {first}");
+    let manager = rustconn_core::config::ConfigManager::with_config_dir(config_dir.clone());
+    let groups = manager.load_groups().expect("load groups");
+    let connections = manager.load_connections().expect("load connections");
+    assert_eq!(groups.len(), 4, "{groups:?}");
+    for (host, site) in [("r1", "SiteA"), ("r2", "SiteB")] {
+        let conn = connections
+            .iter()
+            .find(|c| c.name == host)
+            .unwrap_or_else(|| panic!("{host} was imported"));
+        let group = groups
+            .iter()
+            .find(|g| Some(g.id) == conn.group_id)
+            .unwrap_or_else(|| panic!("{host} is in a saved group"));
+        assert_eq!(group.name, "Routers");
+        let parent = groups
+            .iter()
+            .find(|g| Some(g.id) == group.parent_id)
+            .unwrap_or_else(|| panic!("{host}'s group has a saved parent"));
+        assert_eq!(parent.name, site, "{host}");
+    }
+
+    let second = import();
+    assert!(second.contains("New groups added: 0"), "Got: {second}");
+    assert_eq!(manager.load_groups().expect("load groups").len(), 4);
+}
+
+/// An imported folder with the name and place of a saved group goes into
+/// that group, which the import does not change, so its settings, its jump
+/// host included, apply to the sessions it takes in. The summary names each
+/// such group with the number of connections it received, also through a
+/// subgroup the import added. A dry run names the same groups and writes
+/// nothing. Imported again, the file adds nothing, so no group is named and
+/// neither file is written.
+#[test]
+fn import_names_the_saved_groups_that_received_connections() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_dir = temp_dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let setup: [&[&str]; 2] = [
+        &["group", "create", "--name", "SiteA"],
+        &[
+            "group",
+            "edit",
+            "SiteA",
+            "--ssh-proxy-jump",
+            "bastion.example.com",
+        ],
+    ];
+    for args in setup {
+        let output = run_cli(args, Some(config_dir.as_path()));
+        assert!(output.status.success(), "{args:?}: {}", stderr_str(&output));
+    }
+    let sessions = temp_dir.path().join("Sessions");
+    for (folder, host) in [("SiteA", "a1"), ("SiteA/Routers", "r1"), ("SiteB", "b1")] {
+        let folder = sessions.join(folder);
+        std::fs::create_dir_all(&folder).expect("session folder");
+        std::fs::write(
+            folder.join(format!("{host}.ini")),
+            format!(
+                "S:\"Protocol Name\"=SSH2\nS:\"Hostname\"={host}.example.com\n\
+                 D:\"[SSH2] Port\"=00000016\n"
+            ),
+        )
+        .expect("write session");
+    }
+    let import = |extra: &[&str]| {
+        let mut args = vec!["import", "-f", "secure-crt"];
+        args.extend_from_slice(extra);
+        args.push(sessions.to_str().expect("utf8"));
+        let output = run_cli(&args, Some(config_dir.as_path()));
+        assert!(output.status.success(), "stderr: {}", stderr_str(&output));
+        stdout_str(&output)
+    };
+    let received =
+        "Saved groups that received imported connections: 1\n    - SiteA: 2 connections\n";
+
+    // a1 would land in SiteA, r1 in the Routers group the import adds inside
+    // it; SiteB is new.
+    let files = || {
+        ["connections.toml", "groups.toml"].map(|file| std::fs::read(config_dir.join(file)).ok())
+    };
+    let on_disk = files();
+    let preview = import(&["--dry-run"]);
+    assert!(preview.contains(received), "Got: {preview}");
+    assert!(preview.contains("its jump host included"), "Got: {preview}");
+    assert_eq!(files(), on_disk, "a dry run wrote a file");
+
+    let first = import(&[]);
+    assert!(first.contains("New groups added: 2"), "Got: {first}");
+    assert!(first.contains(received), "Got: {first}");
+    assert!(first.contains("its jump host included"), "Got: {first}");
+    let site = rustconn_core::config::ConfigManager::with_config_dir(config_dir.clone())
+        .load_groups()
+        .expect("load groups")
+        .into_iter()
+        .find(|g| g.name == "SiteA" && g.parent_id.is_none())
+        .expect("SiteA is saved");
+    assert_eq!(site.ssh_proxy_jump.as_deref(), Some("bastion.example.com"));
+    assert_eq!(load_connection(&config_dir, "a1").group_id, Some(site.id));
+
+    // Every save replaces its file through a rename, which gives the file a
+    // new inode: the same inodes mean that nothing was written.
+    #[cfg(unix)]
+    let inodes = || {
+        use std::os::unix::fs::MetadataExt;
+        ["connections.toml", "groups.toml"].map(|file| {
+            std::fs::metadata(config_dir.join(file))
+                .expect("saved")
+                .ino()
+        })
+    };
+    #[cfg(unix)]
+    let before = inodes();
+    let second = import(&[]);
+    assert!(second.contains("New connections added: 0"), "Got: {second}");
+    assert!(second.contains("New groups added: 0"), "Got: {second}");
+    assert!(
+        second.contains("Saved groups that received imported connections: 0\n"),
+        "Got: {second}"
+    );
+    assert!(!second.contains("its jump host included"), "Got: {second}");
+    #[cfg(unix)]
+    assert_eq!(
+        inodes(),
+        before,
+        "an import that added nothing rewrote a file"
+    );
+}
+
+/// `import --auto` takes a connection once, from the first source that
+/// supplies it. Remmina, probed before the SSH config, supplies `web` in
+/// `Lab/Routers`; the SSH config supplies `web` again and `gw`. The dry run
+/// marks the SSH config's `web` as a duplicate, names the saved group Lab,
+/// which `web` would reach through the Routers group the import adds inside
+/// it, and writes neither file. The import then saves Remmina's `web` in
+/// that new group and `gw` in none.
+///
+/// The sources are Asbru-CM in `dirs::config_dir()`, Remmina in
+/// `dirs::data_local_dir()`, which is [`isolated_data_dir`] on Linux and
+/// macOS, and the SSH config in `~/.ssh`, all under the home `cli_command`
+/// gives the CLI. On Linux `dirs::config_dir()` is `XDG_CONFIG_HOME` when
+/// that is set, and `cli_command` passes it through, so the test points it
+/// into the home; otherwise a developer's own Asbru-CM configuration would be
+/// detected. No source reads an absolute system path except the
+/// `/.flatpak-info` probe, and with or without that file every path they scan
+/// is under the home, so nothing below depends on it. Remmina's password
+/// lookup, which runs `secret-tool`, reaches no keyring: the session bus
+/// `cli_command` names does not exist.
+#[test]
+fn import_auto_takes_a_connection_from_the_first_source_that_supplies_it() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_dir = temp_dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let output = run_cli(
+        &["group", "create", "--name", "Lab"],
+        Some(config_dir.as_path()),
+    );
+    assert!(output.status.success(), "stderr: {}", stderr_str(&output));
+    let manager = rustconn_core::config::ConfigManager::with_config_dir(config_dir.clone());
+    let lab = manager
+        .load_groups()
+        .expect("load groups")
+        .into_iter()
+        .find(|g| g.name == "Lab")
+        .expect("Lab is saved")
+        .id;
+
+    let home = isolated_home(&config_dir);
+    let profiles = isolated_data_dir(&config_dir).join("remmina");
+    std::fs::create_dir_all(&profiles).expect("Remmina dir");
+    std::fs::write(
+        profiles.join("web.remmina"),
+        "[remmina]\nname=web\nserver=web.example.com\nprotocol=SSH\ngroup=Lab/Routers\n",
+    )
+    .expect("write Remmina profile");
+    let ssh_dir = home.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("ssh dir");
+    std::fs::write(
+        ssh_dir.join("config"),
+        "Host web\n  HostName web.example.com\n\
+         Host gw\n  HostName gw.example.com\n  Port 2222\n",
+    )
+    .expect("write SSH config");
+
+    let import = |extra: &[&str]| {
+        // `-f` is required, and `--auto` does not use it.
+        let mut args = vec!["import", "-f", "ssh-config", "--auto"];
+        args.extend_from_slice(extra);
+        let output = cli_command(&args, &config_dir)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .output()
+            .expect("Failed to execute CLI");
+        assert!(output.status.success(), "stderr: {}", stderr_str(&output));
+        stdout_str(&output)
+    };
+    let detected = "Detected import sources:\n  ✓ Remmina\n  ✓ SSH Config\n";
+    let received = "Saved groups that received imported connections: 1\n    - Lab: 1 connection\n";
+    let files = || {
+        ["connections.toml", "groups.toml"].map(|file| std::fs::read(config_dir.join(file)).ok())
+    };
+
+    let on_disk = files();
+    let preview = import(&["--dry-run"]);
+    assert!(preview.contains(detected), "Got: {preview}");
+    let (from_remmina, from_ssh_config) = preview
+        .split_once("Importing from SSH Config...")
+        .unwrap_or_else(|| panic!("Got: {preview}"));
+    assert!(
+        from_remmina.contains("    - web (ssh://web.example.com:22)\n"),
+        "Got: {preview}"
+    );
+    assert!(
+        from_ssh_config.contains("    - web (ssh://web.example.com:22) (duplicate, skip)\n"),
+        "Got: {preview}"
+    );
+    assert!(
+        from_ssh_config.contains("    - gw (ssh://gw.example.com:2222)\n"),
+        "Got: {preview}"
+    );
+    assert!(preview.contains(received), "Got: {preview}");
+    assert_eq!(files(), on_disk, "a dry run wrote a file");
+
+    let imported = import(&[]);
+    let summary = "New connections added: 2\n  New groups added: 1\n";
+    assert!(imported.contains(summary), "Got: {imported}");
+    assert!(imported.contains(received), "Got: {imported}");
+    let groups = manager.load_groups().expect("load groups");
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let routers = groups
+        .iter()
+        .find(|g| g.name == "Routers")
+        .unwrap_or_else(|| panic!("Routers is saved: {groups:?}"));
+    assert_eq!(routers.parent_id, Some(lab), "{groups:?}");
+    let connections = manager.load_connections().expect("load connections");
+    let mut saved: Vec<_> = connections
+        .iter()
+        .map(|c| (c.name.as_str(), c.host.as_str(), c.port, c.group_id))
+        .collect();
+    saved.sort_unstable();
+    assert_eq!(
+        saved,
+        [
+            ("gw", "gw.example.com", 2222, None),
+            ("web", "web.example.com", 22, Some(routers.id)),
+        ]
     );
 }
 
@@ -1919,6 +2359,39 @@ fn update_turns_a_switch_off_and_show_reports_it() {
     let text = stdout_str(&csv);
     assert!(text.contains("protocol_config.view_only,false"), "{text}");
     assert!(text.contains("password_source,"), "{text}");
+}
+
+#[test]
+fn rdp_view_only_is_set_by_add_and_turned_off_by_update() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+
+    let add = run_cli(
+        &[
+            "add",
+            "-n",
+            "Desk",
+            "-H",
+            "rdp.example.com",
+            "-P",
+            "rdp",
+            "--rdp-view-only",
+        ],
+        Some(dir),
+    );
+    assert!(add.status.success(), "{}", stderr_str(&add));
+    let value = show_json(dir, "Desk");
+    assert_eq!(value["protocol_config"]["view_only"], true);
+
+    let off = run_cli(&["update", "Desk", "--rdp-view-only", "false"], Some(dir));
+    assert!(off.status.success(), "{}", stderr_str(&off));
+    let value = show_json(dir, "Desk");
+    assert_eq!(value["protocol_config"]["view_only"], false);
+
+    let on = run_cli(&["update", "Desk", "--rdp-view-only"], Some(dir));
+    assert!(on.status.success(), "{}", stderr_str(&on));
+    let value = show_json(dir, "Desk");
+    assert_eq!(value["protocol_config"]["view_only"], true);
 }
 
 #[test]
@@ -2416,4 +2889,1057 @@ fn group_create_edit_and_show_carry_the_jump_host_choice() {
         Some(dir),
     );
     assert!(!bad.status.success());
+}
+
+/// `group add-connection`, `group remove-connection` and `group edit` bump
+/// the `updated_at` of what they change. The merged save gives a connection
+/// or group that another process changed meanwhile to the newer stamp, so
+/// without the bump the command would lose its change to that edit and still
+/// report success.
+#[test]
+fn group_commands_bump_the_updated_at_of_what_they_change() {
+    use rustconn_core::config::ConfigManager;
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let group_stamp = || {
+        ConfigManager::with_config_dir(dir.to_path_buf())
+            .load_groups()
+            .expect("load groups")
+            .into_iter()
+            .find(|g| g.name == "prod")
+            .expect("prod is saved")
+            .updated_at
+    };
+    let membership = |command: &str| {
+        add_ok(
+            &["group", command, "--group", "prod", "--connection", "web"],
+            dir,
+        );
+    };
+    add_ok(&["group", "create", "--name", "prod"], dir);
+    add_ok(&["add", "--name", "web", "--host", "web.example.com"], dir);
+
+    let created = load_connection(dir, "web").updated_at;
+    membership("add-connection");
+    let added = load_connection(dir, "web");
+    assert!(added.group_id.is_some(), "web was not added to prod");
+    assert!(added.updated_at > created, "add-connection kept {created}");
+
+    membership("remove-connection");
+    let removed = load_connection(dir, "web");
+    assert_eq!(removed.group_id, None);
+    assert!(
+        removed.updated_at > added.updated_at,
+        "remove-connection kept {}",
+        added.updated_at
+    );
+
+    let before = group_stamp();
+    add_ok(&["group", "edit", "prod", "--description", "web tier"], dir);
+    assert!(group_stamp() > before, "group edit kept {before}");
+}
+
+/// `group edit --parent` refuses a move that would make the hierarchy loop:
+/// the group itself or one of its subgroups as the new parent.
+#[test]
+fn group_edit_parent_rejects_a_cycle() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    add_ok(&["group", "create", "--name", "prod"], dir);
+    add_ok(
+        &["group", "create", "--name", "eu", "--parent", "prod"],
+        dir,
+    );
+    for parent in ["prod", "eu"] {
+        let out = run_cli(&["group", "edit", "prod", "--parent", parent], Some(dir));
+        assert!(!out.status.success(), "--parent {parent} was accepted");
+        assert!(
+            stderr_str(&out).contains("Cannot move group"),
+            "{}",
+            stderr_str(&out)
+        );
+    }
+    let out = add_ok(&["group", "show", "prod", "--format", "json"], dir);
+    let shown: serde_json::Value = serde_json::from_str(&out).expect("group show prints JSON");
+    assert_eq!(shown["parent_id"], serde_json::Value::Null, "{out}");
+}
+
+/// A group tree for the `group delete` tests: `prod` with the sub-group `eu`,
+/// a separate `other`, and a connection in each plus one ungrouped.
+fn group_delete_fixture(dir: &std::path::Path) {
+    add_ok(&["group", "create", "--name", "prod"], dir);
+    add_ok(
+        &["group", "create", "--name", "eu", "--parent", "prod"],
+        dir,
+    );
+    add_ok(&["group", "create", "--name", "other"], dir);
+    for (name, group) in [("web", "prod"), ("db", "eu"), ("keep", "other")] {
+        add_ok(
+            &[
+                "add",
+                "--name",
+                name,
+                "--host",
+                "h.example.com",
+                "--group",
+                group,
+            ],
+            dir,
+        );
+    }
+    add_ok(&["add", "--name", "loose", "--host", "h.example.com"], dir);
+}
+
+fn saved_group_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        rustconn_core::config::ConfigManager::with_config_dir(dir.to_path_buf())
+            .load_groups()
+            .expect("load groups")
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+    names.sort();
+    names
+}
+
+/// `group delete --cascade --force` takes the group, its sub-group and their
+/// connections, and leaves other groups and their connections alone.
+#[test]
+fn group_delete_cascade_removes_the_subtree_only() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    group_delete_fixture(dir);
+
+    let out = add_ok(&["group", "delete", "prod", "--cascade", "--force"], dir);
+    assert!(
+        out.contains("1 sub-group(s) and 2 connection(s)"),
+        "the summary must count what goes: {out}"
+    );
+    assert_eq!(saved_group_names(dir), ["other"]);
+    let mut left = saved_connection_names(dir);
+    left.sort();
+    assert_eq!(left, ["keep", "loose"]);
+    assert!(load_connection(dir, "keep").group_id.is_some());
+}
+
+/// Without a terminal and without `--force`, `--cascade` refuses and deletes
+/// nothing; `--force` alone is a usage error.
+#[test]
+fn group_delete_cascade_refuses_without_a_terminal() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    group_delete_fixture(dir);
+
+    let out = run_cli(&["group", "delete", "prod", "--cascade"], Some(dir));
+    assert!(!out.status.success(), "a cascade without a terminal ran");
+    assert!(stderr_str(&out).contains("--force"), "{}", stderr_str(&out));
+    assert_eq!(saved_group_names(dir), ["eu", "other", "prod"]);
+    assert_eq!(saved_connection_names(dir).len(), 4);
+
+    let out = run_cli(&["group", "delete", "prod", "--force"], Some(dir));
+    assert!(
+        !out.status.success(),
+        "--force without --cascade was accepted"
+    );
+    assert_eq!(saved_group_names(dir), ["eu", "other", "prod"]);
+}
+
+/// Plain `group delete` keeps its behaviour: the connections become ungrouped,
+/// the child group moves to the deleted group's parent, nothing else goes.
+#[test]
+fn group_delete_without_cascade_keeps_connections_and_children() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    group_delete_fixture(dir);
+
+    add_ok(&["group", "delete", "prod"], dir);
+    assert_eq!(saved_group_names(dir), ["eu", "other"]);
+    assert_eq!(saved_connection_names(dir).len(), 4);
+    assert_eq!(load_connection(dir, "web").group_id, None);
+    let eu = rustconn_core::config::ConfigManager::with_config_dir(dir.to_path_buf())
+        .load_groups()
+        .expect("load groups")
+        .into_iter()
+        .find(|g| g.name == "eu")
+        .expect("eu is kept");
+    assert_eq!(eu.parent_id, None);
+    assert_eq!(load_connection(dir, "db").group_id, Some(eu.id));
+}
+
+/// `group delete --help` states what a plain delete does with the group's
+/// connections and child groups.
+#[test]
+fn group_delete_help_states_plain_delete_semantics() {
+    let out = run_cli(&["group", "delete", "--help"], None);
+    assert!(out.status.success(), "group delete --help failed");
+    let stdout = stdout_str(&out);
+    assert!(stdout.contains("connections become ungrouped"), "{stdout}");
+    assert!(
+        stdout.contains("child groups move to its parent"),
+        "{stdout}"
+    );
+}
+
+/// `test --group`: the group's own connections, as `list --group` picks them.
+/// `up` listens, `down` is a closed port, `nested` sits in a sub-group and
+/// `outside` in no group, so neither of those two may appear.
+#[test]
+fn test_group_tests_the_connections_list_group_shows() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let open = listener
+        .local_addr()
+        .expect("listener address")
+        .port()
+        .to_string();
+    let closed = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe");
+        probe
+            .local_addr()
+            .expect("probe address")
+            .port()
+            .to_string()
+    };
+    add_ok(&["group", "create", "--name", "lab"], dir);
+    add_ok(
+        &["group", "create", "--name", "lab-sub", "--parent", "lab"],
+        dir,
+    );
+    for (name, port, group) in [
+        ("up", &open, Some("lab")),
+        ("down", &closed, Some("lab")),
+        ("nested", &open, Some("lab-sub")),
+        ("outside", &closed, None),
+    ] {
+        let mut args = vec![
+            "add",
+            "-n",
+            name,
+            "-H",
+            "127.0.0.1",
+            "-P",
+            "telnet",
+            "-p",
+            port.as_str(),
+        ];
+        if let Some(group) = group {
+            args.extend(["--group", group]);
+        }
+        add_ok(&args, dir);
+    }
+
+    let out = run_cli(
+        &["test", "--group", "LAB", "-t", "3", "-f", "json"],
+        Some(dir),
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_str(&out));
+    let summary: serde_json::Value =
+        serde_json::from_str(&stdout_str(&out)).expect("test --group prints JSON");
+    assert_eq!(summary["total"], 2, "{summary}");
+    assert_eq!(summary["passed"], 1, "{summary}");
+    assert_eq!(summary["failed"], 1, "{summary}");
+    let mut rows: Vec<(String, String)> = summary["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| {
+            (
+                r["connection_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                r["status"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("down".to_string(), "failed".to_string()),
+            ("up".to_string(), "ok".to_string())
+        ]
+    );
+
+    let out = run_cli(&["test", "--group", "lab-sub", "-f", "csv"], Some(dir));
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    let csv = stdout_str(&out);
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(
+        csv.lines()
+            .nth(1)
+            .is_some_and(|row| row.starts_with("nested,true,")),
+        "{csv}"
+    );
+
+    drop(listener);
+}
+
+/// `test --group` with an unknown or an empty group fails with exit code 2,
+/// like an unknown connection; clap wants exactly one of a name or `--group`.
+#[test]
+fn test_group_refuses_what_it_cannot_test() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    add_ok(&["group", "create", "--name", "lab"], dir);
+    add_ok(&["group", "create", "--name", "empty"], dir);
+    add_ok(
+        &["add", "-n", "up", "-H", "127.0.0.1", "--group", "lab"],
+        dir,
+    );
+
+    for (group, expected) in [
+        ("nope", "Group not found: nope"),
+        ("empty", "no connections"),
+    ] {
+        let out = run_cli(&["test", "--group", group], Some(dir));
+        assert_eq!(out.status.code(), Some(2), "--group {group}");
+        assert!(stderr_str(&out).contains(expected), "{}", stderr_str(&out));
+    }
+
+    let both = run_cli(&["test", "up", "--group", "lab"], Some(dir));
+    assert!(
+        !both.status.success(),
+        "a name and --group were both accepted"
+    );
+    let neither = run_cli(&["test"], Some(dir));
+    assert!(!neither.status.success(), "test ran with no target");
+}
+
+/// Subcommands that had no test at all: on an empty configuration each list
+/// command succeeds, and each lookup of a missing entry fails with a message
+/// that names it, never with a panic.
+#[test]
+fn untested_subcommands_answer_on_an_empty_configuration() {
+    let scratch = TempDir::new().expect("temp dir");
+    let dir = scratch.path();
+
+    for args in [
+        &["template", "list"][..],
+        &["cluster", "list"],
+        &["var", "list"],
+        &["smart-folder", "list"],
+        &["history", "list"],
+        &["stats"],
+        &["codec", "--help"],
+    ] {
+        let out = run_cli(args, Some(dir));
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+    }
+
+    for (args, expected) in [
+        (&["template", "show", "nope"][..], "not found"),
+        (&["cluster", "show", "nope"], "not found"),
+        (&["var", "show", "nope"], "not found"),
+        (&["smart-folder", "show", "nope"], "not found"),
+        (&["history", "show", "nope"], "Invalid UUID"),
+        (&["wol", "nope"], "not found"),
+    ] {
+        let out = run_cli(args, Some(dir));
+        let stderr = stderr_str(&out);
+        assert!(!out.status.success(), "{args:?} succeeded");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?} panicked: {stderr}");
+    }
+}
+
+/// Round trips through the subcommands that had no test: each step must
+/// succeed, and the state it changes must be visible to the next command.
+#[test]
+fn cluster_template_and_var_round_trip_through_the_cli() {
+    let scratch = TempDir::new().expect("temp dir");
+    let dir = Some(scratch.path());
+    let ok = |args: &[&str]| {
+        let out = run_cli(args, dir);
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        stdout_str(&out)
+    };
+
+    ok(&["var", "set", "region", "eu-west"]);
+    assert!(ok(&["var", "show", "region"]).contains("eu-west"));
+    assert!(ok(&["var", "list"]).contains("region"));
+    ok(&["var", "delete", "region"]);
+    assert!(!run_cli(&["var", "show", "region"], dir).status.success());
+
+    ok(&[
+        "template",
+        "create",
+        "--name",
+        "edge",
+        "--host",
+        "edge.test",
+    ]);
+    assert!(ok(&["template", "list"]).contains("edge"));
+    assert!(ok(&["template", "show", "edge"]).contains("edge.test"));
+    ok(&["template", "delete", "edge"]);
+    assert!(!run_cli(&["template", "show", "edge"], dir).status.success());
+
+    ok(&[
+        "add",
+        "--name",
+        "node1",
+        "--host",
+        "10.0.0.1",
+        "--protocol",
+        "rdp",
+    ]);
+    ok(&[
+        "cluster",
+        "create",
+        "--name",
+        "pool",
+        "--connections",
+        "node1",
+    ]);
+    assert!(ok(&["cluster", "list"]).contains("pool"));
+    assert!(ok(&["cluster", "show", "pool"]).contains("node1"));
+    ok(&["cluster", "delete", "pool"]);
+    assert!(!run_cli(&["cluster", "show", "pool"], dir).status.success());
+}
+
+/// `pin`, `unpin` and `move` change one connection and leave the rest alone.
+#[test]
+fn pin_unpin_and_move_change_a_saved_connection() {
+    let scratch = TempDir::new().expect("temp dir");
+    let dir = Some(scratch.path());
+    let ok = |args: &[&str]| {
+        let out = run_cli(args, dir);
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        stdout_str(&out)
+    };
+
+    ok(&[
+        "add",
+        "--name",
+        "node1",
+        "--host",
+        "10.0.0.1",
+        "--protocol",
+        "rdp",
+    ]);
+    ok(&["pin", "node1"]);
+    ok(&["unpin", "node1"]);
+    ok(&["move", "node1", "--group", "lab"]);
+    assert!(ok(&["list", "--group", "lab"]).contains("node1"));
+
+    for args in [&["pin", "ghost"][..], &["unpin", "ghost"]] {
+        let out = run_cli(args, dir);
+        assert!(!out.status.success(), "{args:?} succeeded");
+        assert!(!stderr_str(&out).contains("panicked"), "{args:?}");
+    }
+}
+
+/// `dynamic-folder` used to panic without a Tokio runtime and never saved what
+/// `set` and `remove` changed; `recording list` has nothing to set up.
+#[test]
+fn dynamic_folder_set_and_remove_persist_and_recording_lists() {
+    let scratch = TempDir::new().expect("temp dir");
+    let dir = Some(scratch.path());
+    let ok = |args: &[&str]| {
+        let out = run_cli(args, dir);
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        stdout_str(&out)
+    };
+
+    assert!(ok(&["dynamic-folder", "list", "--format", "table"]).contains("No dynamic folders"));
+    assert_eq!(ok(&["dynamic-folder", "list"]).trim(), "[]");
+    let json = ok(&["dynamic-folder", "list", "--format", "json"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::json!([])
+    );
+    ok(&["group", "create", "--name", "inventory"]);
+    ok(&["dynamic-folder", "set", "inventory", "--script", "true"]);
+    // A second process sees the saved configuration.
+    assert!(ok(&["dynamic-folder", "list"]).contains("inventory"));
+    assert!(ok(&["dynamic-folder", "show", "inventory"]).contains("true"));
+    ok(&["dynamic-folder", "remove", "inventory"]);
+    assert!(ok(&["dynamic-folder", "list", "--format", "table"]).contains("No dynamic folders"));
+    ok(&["recording", "list"]);
+}
+
+/// The offline paths of `recording import`/`delete`, `codec download-h264` and
+/// `wol`: none of them may reach the network, and a bad input is an error that
+/// names the problem, never a panic.
+#[test]
+fn recording_codec_and_wol_work_offline() {
+    let scratch = TempDir::new().expect("temp dir");
+    let dir = Some(scratch.path());
+    let ok = |args: &[&str]| {
+        let out = run_cli(args, dir);
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        stdout_str(&out)
+    };
+
+    // Import a scriptreplay pair, see it listed, then delete it by name.
+    let data = scratch.path().join("session.data");
+    let timing = scratch.path().join("session.timing");
+    std::fs::write(&data, "Script started\nhello\n").expect("write data file");
+    std::fs::write(&timing, "0.1 6\n0.2 6\n").expect("write timing file");
+    let imported = ok(&[
+        "recording",
+        "import",
+        data.to_str().expect("utf-8 path"),
+        timing.to_str().expect("utf-8 path"),
+    ]);
+    let name = imported
+        .split('\'')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no recording name in: {imported}"))
+        .to_string();
+    assert!(ok(&["recording", "list"]).contains(&name));
+    assert!(ok(&["recording", "delete", &name, "--force"]).contains("Deleted"));
+    let gone = run_cli(&["recording", "delete", &name, "--force"], dir);
+    assert!(
+        !gone.status.success(),
+        "a deleted recording was found again"
+    );
+    assert!(stderr_str(&gone).contains("not found"));
+
+    let missing = run_cli(
+        &["recording", "import", "/nonexistent/a", "/nonexistent/b"],
+        dir,
+    );
+    assert!(!missing.status.success());
+    assert!(!stderr_str(&missing).contains("panicked"));
+
+    // Without the licence flag the download prints what it would do and stops.
+    let notice = ok(&["codec", "download-h264"]);
+    assert!(
+        notice.contains("--accept-cisco-license"),
+        "no licence notice: {notice}"
+    );
+
+    // A malformed address is rejected before anything is sent.
+    let bad = run_cli(&["wol", "not-a-mac"], dir);
+    assert!(!bad.status.success());
+    assert!(!stderr_str(&bad).contains("panicked"));
+}
+
+/// A recording whose timing file claims more bytes than the data file holds is
+/// refused, and `delete` without `--force` leaves the recording alone when the
+/// answer is not yes.
+#[test]
+fn recording_import_validates_timing_and_delete_asks_first() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let data = dir.join("s.data");
+    let good = dir.join("good.timing");
+    let bad = dir.join("bad.timing");
+    std::fs::write(&data, "hello").expect("write data");
+    std::fs::write(&good, "0.1 5\n").expect("write timing");
+    std::fs::write(&bad, "0.1 50\n").expect("write timing");
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+    let refused = run_cli(
+        &["recording", "import", &path(&data), &path(&bad)],
+        Some(dir),
+    );
+    assert!(!refused.status.success(), "a timing file past the data");
+    assert!(!stderr_str(&refused).contains("panicked"));
+
+    let imported = run_cli(
+        &["recording", "import", &path(&data), &path(&good)],
+        Some(dir),
+    );
+    assert!(imported.status.success(), "{}", stderr_str(&imported));
+
+    let declined = run_cli_with_stdin(&["recording", "delete", "imported_s"], dir, "n\n");
+    assert!(declined.status.success());
+    assert!(stdout_str(&declined).contains("Aborted"));
+    let listed = run_cli(&["recording", "list"], Some(dir));
+    assert!(stdout_str(&listed).contains("imported_s"), "still listed");
+
+    let confirmed = run_cli_with_stdin(&["recording", "delete", "imported_s"], dir, "y\n");
+    assert!(stdout_str(&confirmed).contains("Deleted"));
+}
+
+/// A connection with no Wake-on-LAN setup is an error that says so, and
+/// nothing is sent.
+#[test]
+fn wol_for_a_connection_without_wol_config_says_so() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let added = run_cli(
+        &[
+            "add",
+            "--name",
+            "plain",
+            "--protocol",
+            "ssh",
+            "--host",
+            "plain.example.com",
+        ],
+        Some(dir),
+    );
+    assert!(added.status.success(), "{}", stderr_str(&added));
+
+    let output = run_cli(&["wol", "plain"], Some(dir));
+    assert!(!output.status.success());
+    let stderr = stderr_str(&output);
+    assert!(stderr.contains("Wake-on-LAN"), "stderr: {stderr}");
+    assert!(!stdout_str(&output).contains("Sending"), "nothing is sent");
+}
+
+/// A MAC address needs no configuration: the packet goes to the broadcast
+/// address given, here the loopback, so the test stays on the machine.
+#[test]
+fn wol_sends_to_the_given_address() {
+    let output = run_cli(
+        &["wol", "AA:BB:CC:DD:EE:FF", "-b", "127.0.0.1", "-p", "9"],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    assert!(
+        stdout.contains("MAC Address: AA:BB:CC:DD:EE:FF"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("127.0.0.1:9"), "{stdout}");
+    assert!(stdout.contains("sent successfully"), "{stdout}");
+}
+
+/// `list --group --recursive` takes in the sub-groups' connections; without
+/// it only the group's own. `test --group` on a group whose connections are
+/// all in sub-groups points at `--recursive`, and `--recursive` needs a group.
+#[test]
+fn group_filters_reach_subgroups_with_recursive() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    for args in [
+        &["group", "create", "--name", "Top"][..],
+        &["group", "create", "--name", "Child", "--parent", "Top"][..],
+        &[
+            "add",
+            "--name",
+            "deep",
+            "--host",
+            "deep.example.com",
+            "--group",
+            "Child",
+        ][..],
+    ] {
+        let out = run_cli(args, Some(dir));
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+    }
+
+    let own = run_cli(&["list", "--group", "Top", "--format", "csv"], Some(dir));
+    assert!(own.status.success(), "{}", stderr_str(&own));
+    assert!(!stdout_str(&own).contains("deep"), "{}", stdout_str(&own));
+    let all = run_cli(
+        &["list", "--group", "Top", "--recursive", "--format", "csv"],
+        Some(dir),
+    );
+    assert!(all.status.success(), "{}", stderr_str(&all));
+    assert!(stdout_str(&all).contains("deep"), "{}", stdout_str(&all));
+
+    let tested = run_cli(&["test", "--group", "Top"], Some(dir));
+    assert!(!tested.status.success());
+    assert!(
+        stderr_str(&tested).contains("--recursive"),
+        "{}",
+        stderr_str(&tested)
+    );
+
+    let no_group = run_cli(&["list", "--recursive"], Some(dir));
+    assert!(!no_group.status.success(), "--recursive alone is refused");
+}
+
+/// `--icon` is checked the way the GUI's Icon field checks it, and a Font
+/// Awesome name the GUI does not bundle gets a warning instead of a silent
+/// empty icon.
+#[test]
+fn icons_are_checked_like_the_gui_checks_them() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let add = |name: &str, icon: &str| {
+        run_cli(
+            &[
+                "add",
+                "--name",
+                name,
+                "--host",
+                "icon.example.com",
+                "--icon",
+                icon,
+            ],
+            Some(dir),
+        )
+    };
+
+    let bundled = add("u", "fa-brands-ubuntu-symbolic");
+    assert!(bundled.status.success(), "{}", stderr_str(&bundled));
+    assert!(!stderr_str(&bundled).contains("Warning"));
+
+    let typo = add("t", "fa-brands-ubunto-symbolic");
+    assert!(typo.status.success(), "a warning, not an error");
+    assert!(
+        stderr_str(&typo).contains("not one of the bundled Font Awesome icons"),
+        "{}",
+        stderr_str(&typo)
+    );
+
+    let emoji = run_cli(
+        &["group", "create", "--name", "G", "--icon", "🧪"],
+        Some(dir),
+    );
+    assert!(emoji.status.success(), "{}", stderr_str(&emoji));
+
+    let invalid = run_cli(
+        &["group", "create", "--name", "H", "--icon", "not an icon!"],
+        Some(dir),
+    );
+    assert!(!invalid.status.success());
+    assert!(
+        stderr_str(&invalid).contains("Invalid icon"),
+        "{}",
+        stderr_str(&invalid)
+    );
+    assert!(!stderr_str(&invalid).contains("panicked"));
+}
+
+/// An Ásbrú-CM file's saved password is read by the import. A build without a
+/// secret backend cannot store it, so it says so and the connection asks for
+/// its password, rather than pointing at a vault entry that does not exist.
+#[cfg(not(feature = "secret-management"))]
+#[test]
+fn asbru_passwords_without_a_secret_backend_fall_back_to_prompt() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let file = dir.join("asbru.yml");
+    std::fs::write(
+        &file,
+        "0f1d2c3b-aaaa-bbbb-cccc-000000000001:\n  _is_group: 0\n  name: \"Encrypted\"\n  \
+         ip: \"10.0.0.5\"\n  user: \"root\"\n  \
+         pass: \"53616c7465645f5f4e61bc00000000003a94b6ce27c57a2a\"\n  method: \"SSH\"\n",
+    )
+    .expect("write asbru file");
+    let path = file.to_string_lossy().into_owned();
+
+    let dry = run_cli(
+        &["import", "--format", "asbru", &path, "--dry-run"],
+        Some(dir),
+    );
+    assert!(dry.status.success(), "{}", stderr_str(&dry));
+    assert!(
+        stdout_str(&dry).contains("Saved passwords that would go to the secret backend: 1"),
+        "{}",
+        stdout_str(&dry)
+    );
+
+    let imported = run_cli(&["import", "--format", "asbru", &path], Some(dir));
+    assert!(imported.status.success(), "{}", stderr_str(&imported));
+    assert!(
+        stderr_str(&imported).contains("1 saved password(s) were not imported"),
+        "{}",
+        stderr_str(&imported)
+    );
+    let shown = run_cli(&["show", "Encrypted", "--format", "json"], Some(dir));
+    assert!(shown.status.success(), "{}", stderr_str(&shown));
+    let json: serde_json::Value = serde_json::from_str(&stdout_str(&shown)).expect("json");
+    assert_eq!(json["password_source"], "Prompt", "{json}");
+}
+
+/// An Ásbrú-CM connection carrying a saved password, `name` at `ip`, in the
+/// group `Prod` when `in_prod`.
+#[cfg(feature = "secret-management")]
+fn asbru_with_password(name: &str, ip: &str, in_prod: bool) -> String {
+    let group = if in_prod {
+        "aaaaaaaa-0000-0000-0000-000000000001:\n  _is_group: 1\n  name: \"Prod\"\n  \
+         children: {}\n"
+    } else {
+        ""
+    };
+    let parent = if in_prod {
+        "  parent: \"aaaaaaaa-0000-0000-0000-000000000001\"\n"
+    } else {
+        ""
+    };
+    format!(
+        "{group}0f1d2c3b-aaaa-bbbb-cccc-000000000001:\n  _is_group: 0\n  name: \"{name}\"\n  \
+         ip: \"{ip}\"\n  user: \"root\"\n  \
+         pass: \"53616c7465645f5f4e61bc00000000003a94b6ce27c57a2a\"\n  method: \"SSH\"\n{parent}"
+    )
+}
+
+/// The saved connections of `config_dir`, read directly.
+#[cfg(feature = "secret-management")]
+fn saved_connections(config_dir: &std::path::Path) -> Vec<rustconn_core::models::Connection> {
+    rustconn_core::config::ConfigManager::with_config_dir(config_dir.to_path_buf())
+        .load_connections()
+        .expect("load connections")
+}
+
+/// A re-imported `db` whose host changed is a new connection, but on a flat
+/// backend (the encrypted file here; the keyring when the group matches) it
+/// keys like the saved `db`. Its password must not replace the saved one: it
+/// asks instead, and the warning names both.
+#[cfg(feature = "secret-management")]
+#[test]
+fn import_keeps_the_saved_password_of_a_connection_with_the_same_vault_key() {
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let added = run_cli_with_stdin(
+        &[
+            "add",
+            "--name",
+            "db",
+            "--host",
+            "10.0.0.1",
+            "--user",
+            "alice",
+            "--password-stdin",
+        ],
+        dir,
+        "old-secret\n",
+    );
+    assert!(added.status.success(), "{}", stderr_str(&added));
+    let file = dir.join("asbru.yml");
+    std::fs::write(&file, asbru_with_password("db", "10.0.0.2", false)).expect("write asbru");
+    let path = file.to_string_lossy().into_owned();
+    let imported = run_cli(&["import", "--format", "asbru", &path], Some(dir));
+    assert!(imported.status.success(), "{}", stderr_str(&imported));
+    let stderr = stderr_str(&imported);
+    assert!(
+        stderr.contains("'db' (10.0.0.2) was not stored") && stderr.contains("'db' (10.0.0.1)"),
+        "{stderr}"
+    );
+    let connections = saved_connections(dir);
+    let new = connections
+        .iter()
+        .find(|c| c.host == "10.0.0.2")
+        .expect("the imported connection is added");
+    assert_eq!(
+        new.password_source,
+        rustconn_core::models::PasswordSource::Prompt
+    );
+    // The saved credential is still alice's, not the imported root's.
+    let get = run_cli(&["secret", "get", "db"], Some(dir));
+    assert!(get.status.success(), "{}", stderr_str(&get));
+    assert!(
+        stdout_str(&get).contains("Username:   alice"),
+        "{}",
+        stdout_str(&get)
+    );
+}
+
+/// An imported connection goes into a saved group whose passwords live in a
+/// backend profile. Its password goes there or nowhere: this profile is one
+/// rustconn-cli cannot open, so the connection asks, rather than having its
+/// password stored in the default backend, where a connect never looks.
+#[cfg(feature = "secret-management")]
+#[test]
+fn import_stores_a_password_in_the_groups_backend_profile_or_not_at_all() {
+    use rustconn_core::config::{ConfigManager, SecretBackendProfile, SecretBackendType};
+    use rustconn_core::models::{ConnectionGroup, PasswordSource};
+
+    let temp = TempDir::new().expect("temp dir");
+    let dir = temp.path();
+    let manager = ConfigManager::with_config_dir(dir.to_path_buf());
+    let mut settings = manager.load_settings().expect("load settings");
+    settings.secrets.preferred_backend = SecretBackendType::EncryptedFile;
+    let profile = SecretBackendProfile::new(
+        "Work".to_string(),
+        SecretBackendType::Bitwarden,
+        &isolated_data_dir(dir),
+    );
+    let profile_id = profile.id;
+    settings.secrets.backend_profiles.push(profile);
+    manager.save_settings(&settings).expect("save settings");
+    let mut prod = ConnectionGroup::new("Prod".to_string());
+    prod.secret_backend = Some(profile_id);
+    manager.save_groups(&[prod.clone()]).expect("save groups");
+
+    let file = dir.join("asbru.yml");
+    std::fs::write(&file, asbru_with_password("db", "10.0.0.2", true)).expect("write asbru");
+    let path = file.to_string_lossy().into_owned();
+    let imported = run_cli(&["import", "--format", "asbru", &path], Some(dir));
+    assert!(imported.status.success(), "{}", stderr_str(&imported));
+    assert!(
+        stderr_str(&imported).contains("rustconn-cli cannot open"),
+        "{}",
+        stderr_str(&imported)
+    );
+    let connections = saved_connections(dir);
+    let new = connections.iter().find(|c| c.name == "db").expect("added");
+    assert_eq!(new.group_id, Some(prod.id), "joins the saved group");
+    assert_eq!(new.password_source, PasswordSource::Prompt);
+}
+
+/// On macOS `secret status` reports the system Keychain as the keyring and
+/// calls it available. The probe opens no Keychain item, so this is safe
+/// without the login Keychain; the configured backend is still switched to
+/// the encrypted file by `cli_command`.
+#[cfg(all(feature = "secret-management", target_os = "macos"))]
+#[test]
+fn secret_status_reports_the_keychain_on_macos() {
+    let temp = TempDir::new().expect("temp dir");
+    let output = run_cli(&["secret", "status"], Some(temp.path()));
+    assert!(output.status.success(), "{}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    assert!(
+        stdout.contains("Keyring (Keychain):   Available ✓"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("libsecret"), "{stdout}");
+}
+
+#[test]
+fn detailed_exit_codes_separate_not_found_and_refused_without_changing_the_defaults() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let added = run_cli(
+        &[
+            "add",
+            "--name",
+            "web1",
+            "--host",
+            "192.0.2.5",
+            "--protocol",
+            "ssh",
+        ],
+        Some(dir),
+    );
+    assert!(added.status.success(), "{}", stderr_str(&added));
+    let script = dir.join("s.sh");
+    std::fs::write(&script, "true\n").expect("write script");
+    let script = script.to_string_lossy().to_string();
+
+    // Not found: 2 as always, 3 with the flag.
+    let code = |args: &[&str]| run_cli(args, Some(dir)).status.code();
+    assert_eq!(code(&["show", "nope"]), Some(2));
+    assert_eq!(code(&["--detailed-exit-codes", "show", "nope"]), Some(3));
+    // Refused (no terminal, no --yes): 1 as always, 4 with the flag.
+    let run = ["run-script", script.as_str(), "--on", "web1"];
+    assert_eq!(code(&run), Some(1));
+    let mut detailed = vec!["--detailed-exit-codes"];
+    detailed.extend(run);
+    assert_eq!(code(&detailed), Some(4));
+}
+
+#[test]
+fn run_command_refuses_without_yes_and_needs_a_command() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let added = run_cli(
+        &[
+            "add",
+            "--name",
+            "web1",
+            "--host",
+            "192.0.2.5",
+            "--protocol",
+            "ssh",
+        ],
+        Some(dir),
+    );
+    assert!(added.status.success(), "{}", stderr_str(&added));
+    let code = |args: &[&str]| run_cli(args, Some(dir)).status.code();
+
+    // No terminal and no --yes: refused before anything is contacted.
+    let refused = run_cli(&["run-command", "web1", "--", "uptime"], Some(dir));
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr_str(&refused).contains("pass --yes"));
+    assert_eq!(
+        code(&[
+            "--detailed-exit-codes",
+            "run-command",
+            "web1",
+            "--",
+            "uptime"
+        ]),
+        Some(4)
+    );
+    // An unknown connection is not found (2, or 3 with the flag).
+    assert_eq!(
+        code(&["run-command", "nope", "--yes", "--", "uptime"]),
+        Some(2)
+    );
+    assert_eq!(
+        code(&[
+            "--detailed-exit-codes",
+            "run-command",
+            "nope",
+            "--yes",
+            "--",
+            "uptime"
+        ]),
+        Some(3)
+    );
+    // The command is required (clap usage error).
+    assert_eq!(code(&["run-command", "web1"]), Some(2));
+}
+
+#[test]
+fn the_exit_code_variable_takes_the_usual_boolean_words() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let code_with = |value: Option<&str>, args: &[&str]| {
+        let mut cmd = cli_command(args, dir);
+        cmd.env_remove("RUSTCONN_DETAILED_EXIT_CODES");
+        if let Some(value) = value {
+            cmd.env("RUSTCONN_DETAILED_EXIT_CODES", value);
+        }
+        cmd.output().expect("run the CLI").status.code()
+    };
+    // Any command still works with the variable set, `list` included.
+    for value in ["1", "0", "true", "false", "yes", "no", "on", "off"] {
+        assert_eq!(code_with(Some(value), &["list"]), Some(0), "{value}");
+    }
+    for value in ["1", "true", "yes", "on"] {
+        assert_eq!(
+            code_with(Some(value), &["show", "nope"]),
+            Some(3),
+            "{value}"
+        );
+    }
+    for value in ["0", "false", "no", "off"] {
+        assert_eq!(
+            code_with(Some(value), &["show", "nope"]),
+            Some(2),
+            "{value}"
+        );
+    }
+    assert_eq!(code_with(None, &["show", "nope"]), Some(2));
+}
+
+#[test]
+fn a_dash_leading_host_is_refused_by_run_command_and_run_script() {
+    use rustconn_core::config::ConfigManager;
+    use rustconn_core::models::Connection;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let dir = temp_dir.path();
+    let bad_host = Connection::new_ssh("dashhost".to_string(), "-oProxyCommand=x".to_string(), 22);
+    let mut bad_user = Connection::new_ssh("dashuser".to_string(), "192.0.2.5".to_string(), 22);
+    bad_user.username = Some("-oProxyCommand=x".to_string());
+    ConfigManager::with_config_dir(dir.to_path_buf())
+        .save_connections(&[bad_host, bad_user])
+        .expect("save connections");
+    let script = dir.join("s.sh");
+    std::fs::write(&script, "true\n").expect("write script");
+    let script = script.to_string_lossy().to_string();
+    let code = |args: &[&str]| run_cli(args, Some(dir)).status.code();
+
+    for name in ["dashhost", "dashuser"] {
+        // 2 as before; 4 with the flag. Nothing is started either way.
+        let cmd = ["run-command", name, "--yes", "--", "uptime"];
+        assert_eq!(code(&cmd), Some(2), "{name}");
+        let mut detailed = vec!["--detailed-exit-codes"];
+        detailed.extend(cmd);
+        assert_eq!(code(&detailed), Some(4), "{name}");
+        let out = run_cli(&detailed, Some(dir));
+        assert!(
+            stderr_str(&out).contains("starts with a dash"),
+            "{}",
+            stderr_str(&out)
+        );
+
+        let run = ["run-script", script.as_str(), "--on", name, "--yes"];
+        assert_eq!(code(&run), Some(2), "{name}");
+        let mut detailed = vec!["--detailed-exit-codes"];
+        detailed.extend(run);
+        assert_eq!(code(&detailed), Some(4), "{name}");
+    }
 }

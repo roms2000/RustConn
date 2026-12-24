@@ -12,11 +12,11 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Label, Orientation, Overlay};
 use rustconn_core::models::{VncClientMode, VncConfig};
-use rustconn_core::protocol::{VncProtocol, detect_vnc_client, detect_vnc_viewer_name};
+use rustconn_core::protocol::{HostInfo, VncProtocol, detect_vnc_viewer_name, install_plan};
 
 use super::{SessionError, SessionState};
 use crate::embedded_vnc::{EmbeddedVncWidget, VncConfig as EmbeddedVncConfig, VncConnectionState};
-use crate::i18n::i18n;
+use crate::i18n::{i18n, i18n_f};
 
 /// Callback type for state change notifications
 type StateCallback = Box<dyn Fn(SessionState) + 'static>;
@@ -37,7 +37,7 @@ type StateCallback = Box<dyn Fn(SessionState) + 'static>;
 /// let widget = VncSessionWidget::new();
 ///
 /// // Connect to VNC server
-/// widget.connect_with_config("192.168.1.100", 5900, None, &config);
+/// widget.connect_with_config("192.168.1.100", 5900, None, &config, VncTransport::Direct);
 /// ```
 #[expect(dead_code, reason = "status_container kept for GTK widget lifecycle")]
 pub struct VncSessionWidget {
@@ -144,15 +144,6 @@ impl VncSessionWidget {
         detect_vnc_viewer_name()
     }
 
-    /// Returns information about the installed VNC client
-    ///
-    /// This provides detailed information including the path and version
-    /// of the detected VNC viewer.
-    #[must_use]
-    pub fn get_vnc_client_info() -> rustconn_core::protocol::ClientInfo {
-        detect_vnc_client()
-    }
-
     /// Sets up callbacks for the embedded VNC widget
     fn setup_embedded_callbacks(&self) {
         let state = self.state.clone();
@@ -219,6 +210,9 @@ impl VncSessionWidget {
     /// * `port` - The port number (typically 5900 + display number)
     /// * `password` - Optional password for authentication
     /// * `config` - VNC protocol configuration with client mode and other settings
+    /// * `transport` - `SshTunnel` when `host:port` is the local end of
+    ///   RustConn's SSH tunnel (jump host), so the connection is not sent in
+    ///   the clear
     ///
     /// # Errors
     ///
@@ -229,6 +223,7 @@ impl VncSessionWidget {
         port: u16,
         password: Option<&str>,
         config: &VncConfig,
+        transport: rustconn_core::vnc_client::VncTransport,
     ) -> Result<(), SessionError> {
         // Check current state
         let current_state = self.state.borrow().clone();
@@ -263,6 +258,23 @@ impl VncSessionWidget {
             embedded_config.scale_override = config.scale_override;
             embedded_config.show_local_cursor = config.show_local_cursor;
             embedded_config.accept_certificate = config.accept_certificate;
+            // These two were dropped here until now, though the dialog offers
+            // them for the embedded client.
+            embedded_config.mptcp = config.mptcp;
+            embedded_config.transport = transport;
+            embedded_config.encoding.clone_from(&config.encoding);
+            // A fixed size without a stored resolution has nothing to ask for;
+            // the desktop then follows the window like a profile that predates
+            // the setting.
+            match (&config.desktop_size, &config.resolution) {
+                (rustconn_core::models::VncDesktopSize::Fixed, Some(resolution)) => {
+                    embedded_config.desktop_size = config.desktop_size;
+                    embedded_config =
+                        embedded_config.with_resolution(resolution.width, resolution.height);
+                }
+                (rustconn_core::models::VncDesktopSize::Fixed, None) => {}
+                (mode, _) => embedded_config.desktop_size = *mode,
+            }
             embedded_config
                 .vnc_viewer_override
                 .clone_from(&config.vnc_viewer_override);
@@ -311,18 +323,20 @@ impl VncSessionWidget {
         password: Option<&str>,
         config: &VncConfig,
     ) -> Result<(), SessionError> {
-        let viewer =
+        let launched = if let Some(viewer) =
             rustconn_core::protocol::resolve_vnc_viewer(config.vnc_viewer_override.as_deref())
-                .ok_or_else(|| {
-                    let client_info = Self::get_vnc_client_info();
-                    let hint = client_info.install_hint.unwrap_or_else(|| {
-                        "Install TigerVNC: sudo apt install tigervnc-viewer".to_string()
-                    });
-                    SessionError::connection_failed(format!("No VNC viewer installed. {hint}"))
-                })?;
+        {
+            self.spawn_external_viewer_with_config(&viewer, host, port, password, config)
+        } else {
+            // The callers only log the error, so the advice also goes out as a
+            // toast. It comes from the component registry, which knows this
+            // host's package manager.
+            let message = missing_viewer_message(HostInfo::detect());
+            crate::toast::show_error_toast_on_active_window(&message);
+            Err(SessionError::connection_failed(message))
+        };
 
-        // Try to spawn external VNC viewer with config
-        match self.spawn_external_viewer_with_config(&viewer, host, port, password, config) {
+        match launched {
             Ok(()) => {
                 *self.is_external.borrow_mut() = true;
                 *self.state.borrow_mut() = SessionState::Connected;
@@ -524,6 +538,25 @@ impl VncSessionWidget {
     }
 }
 
+impl VncSessionWidget {
+    /// Connects a callback for every frame the server delivers (forwards to the
+    /// embedded widget). Fires from the event stream, not from drawing.
+    pub fn connect_frame_arrived<F>(&self, callback: F)
+    where
+        F: Fn() + 'static,
+    {
+        self.embedded_widget.connect_frame_arrived(callback);
+    }
+}
+
+impl VncSessionWidget {
+    /// Reports each start and end of the "Connecting to …" attempt (forwards to
+    /// the embedded widget), for the tab's loading spinner.
+    pub fn connect_connecting_changed<F: Fn(bool) + 'static>(&self, callback: F) {
+        self.embedded_widget.connect_connecting_changed(callback);
+    }
+}
+
 impl Default for VncSessionWidget {
     fn default() -> Self {
         Self::new()
@@ -537,6 +570,44 @@ impl std::fmt::Debug for VncSessionWidget {
             .field("state", &self.state.borrow())
             .finish_non_exhaustive()
     }
+}
+
+/// Registry id of the viewers `resolve_vnc_viewer` picks from.
+const VNC_VIEWER_COMPONENT: &str = "vnc-viewer";
+
+/// What a session that has no external VNC viewer to fall back to tells the
+/// user, in the interface language.
+///
+/// The advice is the component registry's install plan for `host`: the command
+/// for its package manager, or the plan's note where there is none (macOS, an
+/// unknown distribution, a sandbox, a RHEL-family host).
+fn missing_viewer_message(host: HostInfo) -> String {
+    let Some(plan) = install_plan(VNC_VIEWER_COMPONENT, &host) else {
+        return i18n("No VNC viewer found. Install TigerVNC or Remmina.");
+    };
+    let commands: Vec<&str> = plan
+        .commands
+        .iter()
+        .map(|command| command.command)
+        .collect();
+    if commands.is_empty() {
+        let note = plan.note.as_deref().map(i18n).unwrap_or_default();
+        i18n_f("No VNC viewer found. {}", &[&note])
+    } else {
+        i18n_f(
+            "No VNC viewer found. Install one with: {}",
+            &[&commands.join("; ")],
+        )
+    }
+}
+
+/// Never called: makes the registry notes [`missing_viewer_message`] passes to
+/// `i18n()` visible to `xgettext`. These are the notes a native host gets; the
+/// ones the registry composes for a sandbox or a RHEL-family host have no msgid
+/// and are shown in English.
+fn _install_note_markers() {
+    i18n("Install tigervnc-viewer (tigervnc) package. Alternatives: gvncviewer, remmina, krdc");
+    i18n("Install a VNC viewer (RealVNC or TigerVNC), or use macOS Screen Sharing");
 }
 
 #[cfg(test)]
@@ -562,5 +633,42 @@ mod tests {
         let connected = SessionState::Connected;
         assert!(connected.can_transition_to(&SessionState::Disconnected));
         assert!(!connected.can_transition_to(&SessionState::Connecting));
+    }
+
+    /// The advice follows the host: it used to be one English hint per
+    /// platform, with no install command, and it went only to the log. The two
+    /// notes are the strings `_install_note_markers` gives a msgid.
+    #[test]
+    fn missing_viewer_message_follows_the_host() {
+        use rustconn_core::protocol::{HostArch, HostOs, PackageManager, SandboxKind};
+
+        let host = |os, package_manager, sandbox| HostInfo {
+            os,
+            package_manager,
+            sandbox,
+            rhel_family: false,
+            arch: HostArch::X86_64,
+        };
+        let native = SandboxKind::None;
+
+        assert_eq!(
+            missing_viewer_message(host(HostOs::Linux, Some(PackageManager::Apt), native)),
+            "No VNC viewer found. Install one with: sudo apt install tigervnc-viewer"
+        );
+        assert_eq!(
+            missing_viewer_message(host(HostOs::Linux, Some(PackageManager::Dnf), native)),
+            "No VNC viewer found. Install one with: sudo dnf install tigervnc"
+        );
+        assert_eq!(
+            missing_viewer_message(host(HostOs::Linux, None, native)),
+            "No VNC viewer found. Install tigervnc-viewer (tigervnc) package. Alternatives: gvncviewer, remmina, krdc"
+        );
+        assert_eq!(
+            missing_viewer_message(host(HostOs::MacOs, Some(PackageManager::Brew), native)),
+            "No VNC viewer found. Install a VNC viewer (RealVNC or TigerVNC), or use macOS Screen Sharing"
+        );
+        let flatpak = missing_viewer_message(host(HostOs::Linux, None, SandboxKind::Flatpak));
+        assert!(flatpak.starts_with("No VNC viewer found. "), "{flatpak}");
+        assert!(!flatpak.contains("sudo"), "{flatpak}");
     }
 }

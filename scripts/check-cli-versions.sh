@@ -5,8 +5,8 @@
 # time, this script verifies that the upstream APIs/endpoints are accessible
 # and returning expected data formats.
 #
-# TigerVNC is the only component with a static pinned version — it's checked
-# against the GitHub releases API.
+# TigerVNC and evil-winrm are the components with a pinned version. TigerVNC is
+# checked against the GitHub releases API, evil-winrm against RubyGems.
 #
 # Usage:
 #   ./scripts/check-cli-versions.sh          # human-readable report
@@ -136,6 +136,15 @@ check_tigervnc_pinned() {
     echo "${pinned}|${latest}"
 }
 
+check_evil_winrm_pinned() {
+    # evil-winrm is a pinned gem: compare the pin with the newest RubyGems release.
+    local pinned latest
+    pinned=$(awk '/id: "evil-winrm"/{found=1} found && /pinned_version: Some/{gsub(/.*Some\("/,""); gsub(/".*/,""); print; exit}' "$CLI_DOWNLOAD_RS")
+    latest=$(curl -sL --max-time 10 "https://rubygems.org/api/v1/gems/evil-winrm.json" \
+        | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+    echo "${pinned}|${latest}"
+}
+
 # ── Component definitions ─────────────────────────────────────────
 # Format: id|display_name|check_function|type (auto|pinned)
 COMPONENTS=(
@@ -147,6 +156,37 @@ COMPONENTS=(
     "bw|Bitwarden CLI|check_bitwarden_endpoint|auto"
     "op|1Password CLI|check_1password_endpoint|auto"
     "vncviewer|TigerVNC|check_tigervnc_pinned|pinned"
+    "evil-winrm|evil-winrm|check_evil_winrm_pinned|pinned"
+)
+
+# Registry components this script does not check, each with the reason. Not part
+# of the loop above: the exit code and the report are unchanged. The Rust test
+# `every_registry_id_is_in_check_cli_versions` (rustconn-core, component_spec.rs)
+# requires every `COMPONENT_SPECS` id to be in COMPONENTS or here.
+# Format: id|reason
+UNCHECKED_COMPONENTS=(
+    "ssh|system package, not installed by RustConn"
+    "freerdp|system package, not installed by RustConn"
+    "rdesktop|system package, not installed by RustConn"
+    "vnc-viewer|system package, not installed by RustConn"
+    "spice|system package, not installed by RustConn"
+    "telnet|system package, not installed by RustConn"
+    "waypipe|system package, not installed by RustConn"
+    "picocom|system package, not installed by RustConn"
+    "mosh|system package, not installed by RustConn"
+    "mc|system package, not installed by RustConn"
+    "quicssh|installed by the user, not by RustConn"
+    "aws|installer resolves the latest download itself, no version endpoint to compare"
+    "session-manager-plugin|installer resolves the latest download itself, no version endpoint to compare"
+    "gcloud|installer resolves the latest download itself, no version endpoint to compare"
+    "cloudflared|installer resolves the latest download itself, no version endpoint to compare"
+    "az|installed with pip, which picks the version"
+    "oci|installed with pip, which picks the version"
+    "pywinrm|installed with pip, which picks the version"
+    "keepassxc|system package, not installed by RustConn"
+    "pass|system package, not installed by RustConn"
+    "passbolt|installed by the user (Homebrew or a GitHub release), not by RustConn"
+    "pass-cli|installer reads the vendor version list; no endpoint check written yet"
 )
 
 # ── Main ──────────────────────────────────────────────────────────

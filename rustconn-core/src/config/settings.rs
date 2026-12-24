@@ -163,6 +163,22 @@ pub struct TerminalSettings {
     /// unanswered, so the local clipboard cannot be exfiltrated this way.
     #[serde(default)]
     pub allow_osc52_clipboard: bool,
+    /// Strip the DECSET sequences with which a program turns mouse reporting
+    /// on (`CSI ? 1000 ; … h` and the related modes) from the PTY output, so
+    /// the program never captures the mouse and the terminal keeps drag
+    /// selection, right-click and wheel scrolling for itself. Off by default:
+    /// tmux with mouse on and clickable TUIs need the capture to work.
+    #[serde(default)]
+    pub disable_app_mouse_capture: bool,
+    /// On full-screen programs (the alternate screen), translate the wheel
+    /// into PageUp/PageDown key presses instead of the arrow keys VTE sends,
+    /// for programs whose interface scrolls on those keys, such as agent
+    /// TUIs. A page per wheel step is coarse for `less` or an editor, so it
+    /// is off by default. It yields to a program whose mouse tracking
+    /// reaches the terminal; with `disable_app_mouse_capture` on, that
+    /// tracking is stripped, so the wheel pages there too.
+    #[serde(default)]
+    pub wheel_pages_on_alt_screen: bool,
     /// Right-click pastes the clipboard immediately (xterm-style), opt-in.
     ///
     /// Off by default: a right-click shows VTE's native context menu (Copy,
@@ -252,6 +268,18 @@ pub struct TerminalSettings {
     /// straight to the terminal as before.
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
+    /// Let GTK compose dead keys and Compose sequences itself instead of the
+    /// desktop's input method, opt-in, Linux only (issue #486).
+    ///
+    /// Plasma Keyboard composes nothing for a field that says it is a
+    /// terminal, which every VTE terminal does, and GTK 4.20 and later leaves
+    /// composing to the input method under Wayland, so `¨` then `o` types `o`.
+    /// When `true`, the application sets `gtk-im-module` to `simple`, which
+    /// composes in GTK. That turns off IBus and Fcitx (CJK input) for the whole
+    /// application, so it stays off by default. A `GTK_IM_MODULE` in the
+    /// environment takes precedence over the setting. Ignored on macOS.
+    #[serde(default)]
+    pub builtin_compose: bool,
 }
 
 fn default_font_family() -> String {
@@ -338,6 +366,8 @@ impl Default for TerminalSettings {
             sftp_use_mc: default_sftp_use_mc(),
             copy_on_select: false,
             allow_osc52_clipboard: false,
+            disable_app_mouse_capture: false,
+            wheel_pages_on_alt_screen: false,
             right_click_pastes: false,
             right_click_menu_when_captured: false,
             show_scrollbar: default_show_scrollbar(),
@@ -347,6 +377,7 @@ impl Default for TerminalSettings {
             close_on_clean_exit: false,
             option_is_meta: false,
             confirm_multiline_paste: true,
+            builtin_compose: false,
         }
     }
 }
@@ -416,6 +447,47 @@ pub struct SecretSettings {
     /// Preferred secret backend
     #[serde(default = "default_secret_backend")]
     pub preferred_backend: SecretBackendType,
+    /// Bitwarden CLI data directory for this account (`BITWARDENCLI_APPDATA_DIR`).
+    ///
+    /// `bw` keeps its server, login and vault cache in one directory, so it can
+    /// be signed in to one account per directory. `None` is `bw`'s own default
+    /// directory, which is what every existing setup uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitwarden_data_dir: Option<PathBuf>,
+    /// Bitwarden server for this account (self-hosted or EU), applied with
+    /// `bw config server` before an API-key login. `None` leaves the server
+    /// `bw` already has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitwarden_server_url: Option<String>,
+    /// Name the user gave the default backend, shown wherever a backend is
+    /// chosen. `None` shows the backend's own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_name: Option<String>,
+    /// Named backends configured besides this default one.
+    ///
+    /// Each profile carries a complete [`SecretSettings`] of its own, so two
+    /// profiles may use the same backend type with different accounts (a home
+    /// and a work Bitwarden). A connection or group picks one by id in its
+    /// `secret_backend`; see [`Self::for_profile`]. Only the top-level settings
+    /// hold profiles: a profile's own list is always empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_profiles: Vec<SecretBackendProfile>,
+    /// Organization a Bitwarden backend creates RustConn's entries in, with
+    /// `bitwarden_collection_id`; `None` (the default) is the personal vault.
+    /// Entries that already exist stay where they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitwarden_organization_id: Option<String>,
+    /// The collection of `bitwarden_organization_id` new entries go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitwarden_collection_id: Option<String>,
+    /// "Organization / Collection", as shown when it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitwarden_save_location: Option<String>,
+    /// Suffix for this backend's system-keyring entries (its master password,
+    /// token or passphrase): `None` for the default backend, the profile id
+    /// for a profile, so two profiles of one type never share an entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_scope: Option<String>,
     /// Enable fallback to libsecret if `KeePassXC` unavailable
     #[serde(default = "default_true")]
     pub enable_fallback: bool,
@@ -571,6 +643,35 @@ pub struct SecretSettings {
     /// Whether to save the portable passphrase to the system keyring.
     #[serde(default)]
     pub portable_save_to_keyring: bool,
+    /// When RustConn asks to unlock this backend if no password is stored for
+    /// it. Not written while it is the default, so a file saved by this version
+    /// is the same as before for anyone who never touched it.
+    #[serde(default, skip_serializing_if = "UnlockMode::is_default")]
+    pub unlock_mode: UnlockMode,
+}
+
+/// When RustConn asks the user to unlock a backend whose password it does not
+/// store (Bitwarden, KeePass database, portable file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockMode {
+    /// At the first connection that needs the backend, in the context of that
+    /// connection.
+    #[default]
+    OnDemand,
+    /// Once, right after the window is shown. Ignored for backend profiles.
+    AtStartup,
+    /// Never on its own: the user unlocks from Settings or the lock indicator,
+    /// and the startup banner stays up while the backend is locked.
+    Manual,
+}
+
+impl UnlockMode {
+    /// Whether this is the default, for `skip_serializing_if`.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::OnDemand)
+    }
 }
 
 const fn default_true() -> bool {
@@ -614,6 +715,14 @@ impl std::fmt::Debug for SecretSettings {
 
         f.debug_struct("SecretSettings")
             .field("preferred_backend", &self.preferred_backend)
+            .field("bitwarden_data_dir", &self.bitwarden_data_dir)
+            .field("bitwarden_server_url", &self.bitwarden_server_url)
+            .field("default_profile_name", &self.default_profile_name)
+            .field("backend_profiles", &self.backend_profiles)
+            .field("bitwarden_organization_id", &self.bitwarden_organization_id)
+            .field("bitwarden_collection_id", &self.bitwarden_collection_id)
+            .field("bitwarden_save_location", &self.bitwarden_save_location)
+            .field("keyring_scope", &self.keyring_scope)
             .field("enable_fallback", &self.enable_fallback)
             .field("kdbx_path", &self.kdbx_path)
             .field("kdbx_enabled", &self.kdbx_enabled)
@@ -699,6 +808,7 @@ impl std::fmt::Debug for SecretSettings {
                 &redacted(self.portable_passphrase_encrypted.as_ref()),
             )
             .field("portable_save_to_keyring", &self.portable_save_to_keyring)
+            .field("unlock_mode", &self.unlock_mode)
             .finish()
     }
 }
@@ -707,6 +817,14 @@ impl Default for SecretSettings {
     fn default() -> Self {
         Self {
             preferred_backend: default_secret_backend(),
+            bitwarden_data_dir: None,
+            bitwarden_server_url: None,
+            default_profile_name: None,
+            backend_profiles: Vec::new(),
+            bitwarden_organization_id: None,
+            bitwarden_collection_id: None,
+            bitwarden_save_location: None,
+            keyring_scope: None,
             enable_fallback: true,
             kdbx_path: None,
             kdbx_enabled: false,
@@ -750,6 +868,7 @@ impl Default for SecretSettings {
             portable_passphrase: None,
             portable_passphrase_encrypted: None,
             portable_save_to_keyring: false,
+            unlock_mode: UnlockMode::OnDemand,
         }
     }
 }
@@ -757,6 +876,14 @@ impl Default for SecretSettings {
 impl PartialEq for SecretSettings {
     fn eq(&self, other: &Self) -> bool {
         self.preferred_backend == other.preferred_backend
+            && self.bitwarden_data_dir == other.bitwarden_data_dir
+            && self.bitwarden_server_url == other.bitwarden_server_url
+            && self.default_profile_name == other.default_profile_name
+            && self.backend_profiles == other.backend_profiles
+            && self.bitwarden_organization_id == other.bitwarden_organization_id
+            && self.bitwarden_collection_id == other.bitwarden_collection_id
+            && self.bitwarden_save_location == other.bitwarden_save_location
+            && self.keyring_scope == other.keyring_scope
             && self.enable_fallback == other.enable_fallback
             && self.kdbx_path == other.kdbx_path
             && self.kdbx_enabled == other.kdbx_enabled
@@ -794,6 +921,7 @@ impl PartialEq for SecretSettings {
             && self.portable_file_path == other.portable_file_path
             && self.portable_passphrase_encrypted == other.portable_passphrase_encrypted
             && self.portable_save_to_keyring == other.portable_save_to_keyring
+            && self.unlock_mode == other.unlock_mode
         // Note: runtime-only SecretString fields (kdbx_password, bitwarden_password,
         // bitwarden_client_id, bitwarden_client_secret, onepassword_service_account_token,
         // passbolt_passphrase, portable_passphrase) are intentionally excluded — they are
@@ -884,6 +1012,301 @@ pub enum SecretBackendType {
     /// Proton Pass CLI (`pass-cli`). Appended after the older variants so
     /// existing configs round-trip unchanged.
     ProtonPass,
+}
+
+/// A named secret backend configured besides the default one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretBackendProfile {
+    /// What connections and groups refer to it by.
+    pub id: Uuid,
+    /// Name the user gave it ("Bitwarden - Work").
+    pub name: String,
+    /// The backend and its configuration. `preferred_backend` is the type.
+    pub settings: SecretSettings,
+}
+
+impl SecretBackendProfile {
+    /// The `bw` data directory of the profile `id`: `<data_root>/bitwarden/<id>`.
+    ///
+    /// The only directory a profile ever uses, and the only one removing the
+    /// profile deletes (see [`remove_profile_data_dir`]). The value stored
+    /// in the file is not trusted: [`SecretSettings::normalize_profiles`]
+    /// puts this one back on load.
+    #[must_use]
+    pub fn data_dir(data_root: &std::path::Path, id: Uuid) -> std::path::PathBuf {
+        data_root.join("bitwarden").join(id.to_string())
+    }
+
+    /// A new profile of type `backend`, named `name`.
+    ///
+    /// Copies nothing from the default backend's configuration: a profile is
+    /// a separate account. Every profile gets its own keyring scope and its
+    /// own `bw` data directory under `data_root` (used only while its type is
+    /// Bitwarden), so it signs in and remembers its secrets independently.
+    #[must_use]
+    pub fn new(name: String, backend: SecretBackendType, data_root: &std::path::Path) -> Self {
+        let id = Uuid::new_v4();
+        let settings = SecretSettings {
+            preferred_backend: backend,
+            bitwarden_data_dir: Some(Self::data_dir(data_root, id)),
+            keyring_scope: Some(id.to_string()),
+            ..SecretSettings::default()
+        };
+        Self { id, name, settings }
+    }
+}
+
+/// Deletes the `bw` data directory of the profile `id`, after making sure it
+/// is that profile's own directory under `data_root`.
+///
+/// The directory is resolved on disk and must be exactly
+/// `<data_root>/bitwarden/<id>`, a real directory and not a link to one;
+/// anything else is refused and left alone, since the deletion cannot be
+/// undone. A directory that does not exist is nothing to delete.
+///
+/// # Errors
+/// Returns why the directory was refused or could not be deleted.
+pub fn remove_profile_data_dir(data_root: &std::path::Path, id: Uuid) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let dir = SecretBackendProfile::data_dir(data_root, id);
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    let parent = std::fs::canonicalize(data_root.join("bitwarden"))?;
+    let real = std::fs::canonicalize(&dir)?;
+    let name_matches = real
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new(&id.to_string()));
+    if !name_matches || real.parent() != Some(parent.as_path()) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not the profile's own directory", real.display()),
+        ));
+    }
+    std::fs::remove_dir_all(real)
+}
+
+/// What `secret_backends.toml` holds: the backend profiles and the name of
+/// the default backend, kept apart from `config.toml`.
+///
+/// An older `RustConn` that saves `config.toml` writes back only the fields
+/// it knows, so profiles kept there would be dropped without a word. In a
+/// file of their own they survive a run of an older version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendProfilesFile {
+    /// [`SecretSettings::default_profile_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_name: Option<String>,
+    /// [`SecretSettings::backend_profiles`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_profiles: Vec<SecretBackendProfile>,
+}
+
+impl BackendProfilesFile {
+    /// True when there is nothing to keep.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.default_profile_name.is_none() && self.backend_profiles.is_empty()
+    }
+}
+
+impl SecretSettings {
+    /// Takes the profiles and the default backend's name out of these
+    /// settings, leaving them as an older `RustConn` would write them.
+    pub fn take_profiles(&mut self) -> BackendProfilesFile {
+        BackendProfilesFile {
+            default_profile_name: self.default_profile_name.take(),
+            backend_profiles: std::mem::take(&mut self.backend_profiles),
+        }
+    }
+
+    /// Restores every profile's runtime secrets from their encrypted copies.
+    ///
+    /// The default backend's are restored lazily, for its type only; a
+    /// profile's are few and decrypting is local and instant, so all of them
+    /// are restored at once. Secrets kept in the system keyring are read
+    /// separately (they may block).
+    pub fn decrypt_profile_secrets(&mut self) {
+        for profile in &mut self.backend_profiles {
+            let s = &mut profile.settings;
+            if s.kdbx_password.is_none() && s.kdbx_password_encrypted.is_some() {
+                s.decrypt_password();
+            }
+            if s.bitwarden_password.is_none() && s.bitwarden_password_encrypted.is_some() {
+                s.decrypt_bitwarden_password();
+            }
+            if s.bitwarden_client_id_encrypted.is_some()
+                || s.bitwarden_client_secret_encrypted.is_some()
+            {
+                s.decrypt_bitwarden_api_credentials();
+            }
+            if s.onepassword_service_account_token.is_none()
+                && s.onepassword_service_account_token_encrypted.is_some()
+            {
+                s.decrypt_onepassword_token();
+            }
+            if s.passbolt_passphrase.is_none() && s.passbolt_passphrase_encrypted.is_some() {
+                s.decrypt_passbolt_passphrase();
+            }
+            if s.portable_passphrase.is_none() && s.portable_passphrase_encrypted.is_some() {
+                s.decrypt_portable_passphrase();
+            }
+        }
+    }
+
+    /// Fills each runtime-only secret still empty here from `previous`, for
+    /// the default backend and for every profile `previous` also has.
+    ///
+    /// For settings that were just collected from a dialog, which leaves
+    /// password entries blank: without this, saving would forget the secrets
+    /// loaded at startup until the next start (issue #259).
+    pub fn restore_runtime_secrets(&mut self, previous: &Self) {
+        fn fill(slot: &mut Option<SecretString>, from: Option<&SecretString>) {
+            if slot.is_none() {
+                *slot = from.cloned();
+            }
+        }
+        fn one(to: &mut SecretSettings, from: &SecretSettings) {
+            fill(&mut to.kdbx_password, from.kdbx_password.as_ref());
+            fill(&mut to.bitwarden_password, from.bitwarden_password.as_ref());
+            fill(
+                &mut to.bitwarden_client_id,
+                from.bitwarden_client_id.as_ref(),
+            );
+            fill(
+                &mut to.bitwarden_client_secret,
+                from.bitwarden_client_secret.as_ref(),
+            );
+            fill(
+                &mut to.onepassword_service_account_token,
+                from.onepassword_service_account_token.as_ref(),
+            );
+            fill(
+                &mut to.passbolt_passphrase,
+                from.passbolt_passphrase.as_ref(),
+            );
+            fill(
+                &mut to.portable_passphrase,
+                from.portable_passphrase.as_ref(),
+            );
+        }
+        one(self, previous);
+        for profile in &mut self.backend_profiles {
+            if let Some(old) = previous
+                .backend_profiles
+                .iter()
+                .find(|p| p.id == profile.id)
+            {
+                one(&mut profile.settings, &old.settings);
+            }
+        }
+    }
+
+    /// Puts every profile back in the shape the rest of the code relies on.
+    ///
+    /// A profile is one backend: its own settings never hold profiles or a
+    /// default-profile name, and its keyring scope is its id. Both are only
+    /// set that way by [`SecretBackendProfile::new`], so a hand-edited or
+    /// damaged config file is corrected here when it is loaded, rather than
+    /// trusted.
+    ///
+    /// A profile's `bw` data directory is put back to
+    /// [`SecretBackendProfile::data_dir`] under `data_root` as well, since
+    /// removing the profile deletes that directory.
+    pub fn normalize_profiles(&mut self, data_root: &std::path::Path) {
+        for profile in &mut self.backend_profiles {
+            let s = &mut profile.settings;
+            let dir = Some(SecretBackendProfile::data_dir(data_root, profile.id));
+            if s.bitwarden_data_dir != dir {
+                tracing::warn!(
+                    profile = %profile.id,
+                    "Secret backend profile named another bw data directory; reset to its own"
+                );
+                s.bitwarden_data_dir = dir;
+            }
+            if !s.backend_profiles.is_empty() || s.default_profile_name.is_some() {
+                tracing::warn!(
+                    profile = %profile.id,
+                    "Secret backend profile held profiles of its own; dropped"
+                );
+                s.backend_profiles.clear();
+                s.default_profile_name = None;
+            }
+            let scope = Some(profile.id.to_string());
+            if s.keyring_scope != scope {
+                tracing::warn!(
+                    profile = %profile.id,
+                    "Secret backend profile had another keyring scope; reset to its id"
+                );
+                s.keyring_scope = scope;
+            }
+        }
+    }
+
+    /// Whether `profile` names a backend that can be used here: `None` (the
+    /// default backend), or the id of a profile configured on this computer.
+    #[must_use]
+    pub fn has_profile(&self, profile: Option<Uuid>) -> bool {
+        profile.is_none_or(|id| self.backend_profiles.iter().any(|p| p.id == id))
+    }
+
+    /// The database of a selected profile, or the effective default database.
+    ///
+    /// A narrowed profile retains its UUID as its keyring scope. Its database
+    /// remains authoritative even when no file is configured for that profile.
+    #[must_use]
+    pub fn database_for<'a>(
+        &'a self,
+        profile: Option<Uuid>,
+        local: Option<&'a std::path::Path>,
+    ) -> Option<&'a std::path::Path> {
+        if let Some(id) = profile {
+            if let Some(found) = self.backend_profiles.iter().find(|p| p.id == id) {
+                return found.settings.kdbx_path.as_deref();
+            }
+            if self
+                .keyring_scope
+                .as_deref()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                == Some(id)
+            {
+                return self.kdbx_path.as_deref();
+            }
+        }
+        local.or(self.kdbx_path.as_deref())
+    }
+
+    /// Mutable runtime settings for this exact profile; never substitutes the default.
+    pub fn exact_profile_mut(&mut self, profile: Option<Uuid>) -> Option<&mut Self> {
+        match profile {
+            None => Some(self),
+            Some(id) => self
+                .backend_profiles
+                .iter_mut()
+                .find(|p| p.id == id)
+                .map(|p| &mut p.settings),
+        }
+    }
+
+    /// The settings vault operations use for the backend `profile` names.
+    ///
+    /// `None`, and an id with no profile (a choice made on another computer,
+    /// or a profile since removed), give these default settings, so such a
+    /// connection falls back to the default backend rather than failing.
+    #[must_use]
+    pub fn for_profile(&self, profile: Option<Uuid>) -> &Self {
+        profile
+            .and_then(|id| self.backend_profiles.iter().find(|p| p.id == id))
+            .map_or(self, |p| &p.settings)
+    }
 }
 
 impl SecretBackendType {
@@ -1080,6 +1503,54 @@ impl SidebarFontSize {
     }
 }
 
+/// What a connection's tab title shows besides the connection name (issue #597).
+///
+/// Lets tabs of identically named connections in different folders (`PVE` under
+/// two customers) be told apart. The sidebar is not affected. The composition
+/// itself is [`crate::tab_title::session_tab_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabTitleFormat {
+    /// The connection name alone, the behaviour before the setting existed.
+    #[default]
+    ConnectionName,
+    /// `Parent folder / Connection name`: the folder the connection sits in.
+    ParentFolder,
+    /// `Folder / Subfolder / Connection name`: every folder from the top.
+    FolderPath,
+    /// `Connection name / Host`: the host that was connected to.
+    Host,
+}
+
+impl TabTitleFormat {
+    /// Every format, in the order the Settings combo lists them.
+    pub const ALL: [Self; 4] = [
+        Self::ConnectionName,
+        Self::ParentFolder,
+        Self::FolderPath,
+        Self::Host,
+    ];
+
+    /// Maps a combo position back to the format; an unknown index is the default.
+    #[must_use]
+    pub fn from_index(index: u32) -> Self {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| Self::ALL.get(i).copied())
+            .unwrap_or_default()
+    }
+
+    /// Combo position of this format, the inverse of [`Self::from_index`].
+    #[must_use]
+    pub fn to_index(self) -> u32 {
+        Self::ALL
+            .iter()
+            .position(|format| *format == self)
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(0)
+    }
+}
+
 /// Action to perform when the application starts
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1167,6 +1638,17 @@ pub struct UiSettings {
     /// edge.
     #[serde(default)]
     pub sidebar_drag_resize: bool,
+    /// Show a Quick Connect button in the header bar, after the sidebar
+    /// toggle (issue #606). Off by default; the main menu and the sidebar keep
+    /// their own entries.
+    #[serde(default)]
+    pub show_header_quick_connect: bool,
+    /// Show a Search Connections button in the header bar, next to the
+    /// optional Quick Connect button (issue #606). It opens the command
+    /// palette, which searches saved connections without showing the sidebar.
+    /// Off by default.
+    #[serde(default)]
+    pub show_header_search: bool,
     /// Enable tray icon
     #[serde(default = "default_true")]
     pub enable_tray_icon: bool,
@@ -1244,13 +1726,13 @@ pub struct UiSettings {
     /// macOS default are fixed.
     #[serde(default)]
     pub compact_ui: bool,
-    /// Automatically enable compact interface when the window is small.
+    /// Retired in 0.29.3 and ignored: was "compact automatically on small
+    /// windows".
     ///
-    /// When `true`, the `.compact` chrome engages on its own once the window
-    /// drops below a size threshold (short and/or narrow), and relaxes again
-    /// when the window grows — independent of the manual [`Self::compact_ui`]
-    /// switch (which, when on, always forces compact). Off by default so
-    /// existing behavior is unchanged.
+    /// Compact is an explicit choice ([`Self::compact_ui`]), and a narrow
+    /// window already returns to the full layout, so the automatic switch was
+    /// redundant. Kept for the same load/downgrade reason as
+    /// `color_tabs_by_protocol`.
     #[serde(default)]
     pub compact_auto: bool,
     /// Vertical margin (px) above and below each sidebar connection row.
@@ -1294,6 +1776,12 @@ pub struct UiSettings {
     /// Independent of the WM window title (issue #211 is unaffected).
     #[serde(default)]
     pub window_title_shows_path: bool,
+    /// What a connection's tab title shows next to the connection name
+    /// (issue #597). The window title follows the tab title. A config written
+    /// before the key existed loads as [`TabTitleFormat::ConnectionName`], the
+    /// earlier behaviour.
+    #[serde(default)]
+    pub tab_title_format: TabTitleFormat,
     /// Make a double-click in the sidebar always start another session.
     ///
     /// Default `false`: a double-click focuses the connection's already-open
@@ -1379,6 +1867,16 @@ pub struct UiSettings {
     /// exists rather than by a preference.
     #[serde(default)]
     pub show_directional_tab_close: bool,
+    /// Ask before closing a tab whose session is connected (issue #505).
+    ///
+    /// Default `true`: ending a live session by a stray click or Ctrl+W loses
+    /// the work in it, and the window's own quit already asks. A config written
+    /// before the key existed therefore also gets the question; the setting is
+    /// the way to turn it off. Applies to the main window's tab bar. A tab still
+    /// connecting, a disconnected one, a local shell and a close the application
+    /// makes itself (Disconnect, a finished script) never ask.
+    #[serde(default = "default_true")]
+    pub confirm_close_connected_tab: bool,
     /// Remember keyboard passthrough state across restarts.
     ///
     /// Automatically capture system keyboard shortcuts (such as Alt+Tab and
@@ -1432,11 +1930,6 @@ impl UiSettings {
         // Trim to max size
         self.search_history.truncate(MAX_SEARCH_HISTORY_ENTRIES);
     }
-
-    /// Clears the search history
-    pub fn clear_search_history(&mut self) {
-        self.search_history.clear();
-    }
 }
 
 /// Session restore settings
@@ -1484,6 +1977,8 @@ impl Default for UiSettings {
             window_maximized: false,
             sidebar_width: None,
             sidebar_drag_resize: false,
+            show_header_quick_connect: false,
+            show_header_search: false,
             enable_tray_icon: true,
             minimize_to_tray: false,
             expanded_groups: std::collections::HashSet::new(),
@@ -1504,6 +1999,7 @@ impl Default for UiSettings {
             terminal_passthrough_ctrl: true,
             window_title_shows_connection: false,
             window_title_shows_path: false,
+            tab_title_format: TabTitleFormat::default(),
             double_click_opens_new_session: false,
             auto_hide_sidebar_on_connect: false,
             open_tunnelled_browser_in_embedded: default_true(),
@@ -1512,6 +2008,7 @@ impl Default for UiSettings {
             show_split_pane_labels: true,
             hide_split_pane_hover_controls: false,
             show_directional_tab_close: false,
+            confirm_close_connected_tab: true,
             keyboard_passthrough: false,
             remote_desktop_auto_capture_shortcuts: false,
         }
@@ -1918,6 +2415,14 @@ impl SecretSettings {
         let mut failed = Vec::new();
         if !self.apply_portable_persistence(portable) {
             failed.push("Portable encrypted file");
+        }
+        // Each profile follows the same rule with its own choices.
+        for profile in &mut self.backend_profiles {
+            for backend in profile.settings.apply_storage_persistence() {
+                if !failed.contains(&backend) {
+                    failed.push(backend);
+                }
+            }
         }
         failed
     }
@@ -2458,6 +2963,18 @@ mod tests {
         assert!(!rendered.contains("snap_embedded_browser_allowed"));
         assert!(!rendered.contains("snap_browser_notice_shown"));
     }
+    /// A dev build of 0.29.3 wrote `sidebar_fit_content`; the key is gone and
+    /// is dropped on the next save. The retired `compact_auto` still loads and
+    /// round-trips, so a downgrade finds the value it wrote.
+    #[test]
+    fn retired_sidebar_fit_and_compact_auto_keys_load() {
+        let ui: UiSettings = toml::from_str("sidebar_fit_content = true\ncompact_auto = true\n")
+            .expect("a config with the retired keys must still parse");
+        assert!(ui.compact_auto);
+        let rendered = toml::to_string(&ui).expect("serialize");
+        assert!(!rendered.contains("sidebar_fit_content"));
+        assert!(rendered.contains("compact_auto = true"));
+    }
 
     /// Right-click paste is opt-in: a fresh install must default to `false`, so
     /// the long-standing native context menu stays the default behaviour
@@ -2494,6 +3011,25 @@ mod tests {
         use super::TerminalSettings;
 
         assert!(!TerminalSettings::default().allow_osc52_clipboard);
+    }
+
+    /// `false`, because tmux with mouse on and clickable TUIs need the capture
+    /// to reach them; taking the mouse away from every program is a choice.
+    #[test]
+    fn disable_app_mouse_capture_defaults_to_false() {
+        use super::TerminalSettings;
+
+        assert!(!TerminalSettings::default().disable_app_mouse_capture);
+    }
+
+    /// Off by default: on the normal screen the wheel already scrolls the
+    /// scrollback, and translating it to keys would surprise every program
+    /// that reads them.
+    #[test]
+    fn wheel_pages_on_alt_screen_defaults_to_false() {
+        use super::TerminalSettings;
+
+        assert!(!TerminalSettings::default().wheel_pages_on_alt_screen);
     }
 
     /// A config written before the field existed must still parse, and must load
@@ -2597,6 +3133,26 @@ mod tests {
         let explicit_on: UiSettings = toml::from_str("show_directional_tab_close = true")
             .expect("a config with the key must parse");
         assert!(explicit_on.show_directional_tab_close);
+    }
+
+    /// The close confirmation is on by default, also for a config written before
+    /// the key existed, and an explicit off is kept.
+    #[test]
+    fn confirm_close_connected_tab_default_on_and_explicit_false_is_kept() {
+        assert!(UiSettings::default().confirm_close_connected_tab);
+
+        let without_key: UiSettings = toml::from_str(r#"color_scheme = "system""#)
+            .expect("a config without the key must parse");
+        assert!(without_key.confirm_close_connected_tab);
+
+        let explicit_off: UiSettings = toml::from_str("confirm_close_connected_tab = false")
+            .expect("a config with the key must parse");
+        assert!(!explicit_off.confirm_close_connected_tab);
+
+        let round_trip: UiSettings =
+            toml::from_str(&toml::to_string(&explicit_off).expect("serialises"))
+                .expect("round trip");
+        assert!(!round_trip.confirm_close_connected_tab);
     }
 
     /// The persisted spelling is part of the config format: renaming a variant
@@ -2882,6 +3438,25 @@ mod tests {
         assert!(enabled.auto_hide_sidebar_on_connect);
     }
 
+    /// Issue #486: a config predating `builtin_compose` loads with it off, and
+    /// an explicit `true` survives a save and a load.
+    #[test]
+    fn builtin_compose_round_trips_through_toml() {
+        use crate::config::TerminalSettings;
+
+        let without_key: TerminalSettings =
+            toml::from_str("font_size = 11\n").expect("a [terminal] table without the key");
+        assert!(!without_key.builtin_compose);
+
+        let on = TerminalSettings {
+            builtin_compose: true,
+            ..Default::default()
+        };
+        let text = toml::to_string(&on).expect("terminal settings serialise");
+        let back: TerminalSettings = toml::from_str(&text).expect("and parse back");
+        assert!(back.builtin_compose);
+    }
+
     /// Issue #3: an unset or out-of-range saved width resets to the default
     /// (as in 0.23.12) instead of being clamped; an in-range one is kept.
     #[test]
@@ -2908,6 +3483,275 @@ mod tests {
         assert_eq!(
             loaded.session_toolbar_handle_position,
             SessionToolbarHandlePosition::TopCentre
+        );
+    }
+}
+
+/// The platform default backend, and where a backend profile falls back to,
+/// asserted per platform: the system Keychain on macOS, libsecret elsewhere.
+#[cfg(test)]
+mod platform_default_backend_tests {
+    use super::{AppSettings, SecretBackendProfile, SecretBackendType, SecretSettings};
+    use crate::secret::plan::select_backend_for_load;
+    use std::path::Path;
+
+    const PLATFORM_DEFAULT: SecretBackendType = if cfg!(target_os = "macos") {
+        SecretBackendType::MacOsKeychain
+    } else {
+        SecretBackendType::LibSecret
+    };
+
+    /// A fresh install, a settings file without `[secrets]`, and a
+    /// `[secrets]` table without `preferred_backend` all get the platform's
+    /// keyring.
+    #[test]
+    fn a_missing_backend_is_the_platform_keyring() {
+        assert_eq!(
+            SecretSettings::default().preferred_backend,
+            PLATFORM_DEFAULT
+        );
+        let no_table: AppSettings = toml::from_str("").expect("an empty settings file");
+        assert_eq!(no_table.secrets.preferred_backend, PLATFORM_DEFAULT);
+        let no_field: AppSettings = toml::from_str("[secrets]\nkdbx_enabled = false\n")
+            .expect("a [secrets] table without preferred_backend");
+        assert_eq!(no_field.secrets.preferred_backend, PLATFORM_DEFAULT);
+    }
+
+    /// A stored choice is kept on every platform: a configuration copied
+    /// from Linux still says libsecret on macOS (the Keychain serves it),
+    /// and is not rewritten on load.
+    #[test]
+    fn a_stored_backend_is_kept() {
+        for (stored, expected) in [
+            ("lib_secret", SecretBackendType::LibSecret),
+            ("mac_os_keychain", SecretBackendType::MacOsKeychain),
+        ] {
+            let parsed: AppSettings =
+                toml::from_str(&format!("[secrets]\npreferred_backend = \"{stored}\"\n"))
+                    .expect("a stored backend");
+            assert_eq!(parsed.secrets.preferred_backend, expected, "{stored}");
+        }
+        let rendered = toml::to_string(&SecretSettings {
+            preferred_backend: SecretBackendType::MacOsKeychain,
+            ..SecretSettings::default()
+        })
+        .expect("serialize");
+        assert!(
+            rendered.contains("preferred_backend = \"mac_os_keychain\""),
+            "{rendered}"
+        );
+    }
+
+    /// A profile that names no usable profile (removed, or made on another
+    /// computer) reads with the default backend, which is the Keychain on a
+    /// fresh macOS install; a KeePass profile with no database falls back
+    /// to the keyring too.
+    #[test]
+    fn profiles_fall_back_to_the_platform_keyring() {
+        let mut secrets = SecretSettings::default();
+        let keepass = SecretBackendProfile::new(
+            "KeePass".into(),
+            SecretBackendType::KeePassXc,
+            Path::new("/data"),
+        );
+        let keepass_id = keepass.id;
+        secrets.backend_profiles.push(keepass);
+        let unknown = Some(uuid::Uuid::new_v4());
+        assert_eq!(
+            select_backend_for_load(secrets.for_profile(unknown)),
+            PLATFORM_DEFAULT
+        );
+        assert_eq!(
+            select_backend_for_load(secrets.for_profile(None)),
+            PLATFORM_DEFAULT
+        );
+        let profile = secrets.for_profile(Some(keepass_id));
+        assert_eq!(profile.preferred_backend, SecretBackendType::KeePassXc);
+        assert!(profile.kdbx_path.is_none() && profile.enable_fallback);
+        assert_eq!(
+            select_backend_for_load(profile),
+            SecretBackendType::LibSecret
+        );
+    }
+}
+
+#[cfg(test)]
+mod backend_profile_tests {
+    use super::{AppSettings, SecretBackendProfile, SecretBackendType, SecretSettings};
+    use secrecy::{ExposeSecret, SecretString};
+    use std::path::Path;
+
+    fn work() -> SecretBackendProfile {
+        SecretBackendProfile::new(
+            "Work".into(),
+            SecretBackendType::Bitwarden,
+            Path::new("/data"),
+        )
+    }
+
+    #[test]
+    fn session_unlock_does_not_fall_back_or_modify_another_profile() {
+        let mut settings = SecretSettings::default();
+        for name in ["Work", "Home"] {
+            settings.backend_profiles.push(SecretBackendProfile::new(
+                name.into(),
+                SecretBackendType::KdbxFile,
+                std::path::Path::new("/data"),
+            ));
+        }
+        let id = settings.backend_profiles[0].id;
+        settings.exact_profile_mut(Some(id)).unwrap().kdbx_password =
+            Some(secrecy::SecretString::from("synthetic"));
+        assert!(settings.for_profile(Some(id)).kdbx_password.is_some());
+        assert!(settings.kdbx_password.is_none());
+        assert!(
+            settings.backend_profiles[1]
+                .settings
+                .kdbx_password
+                .is_none()
+        );
+        settings.backend_profiles.remove(0);
+        assert!(settings.exact_profile_mut(Some(id)).is_none());
+    }
+
+    #[test]
+    fn a_new_profile_has_its_own_account_and_keyring_scope() {
+        let a = work();
+        let b = work();
+        assert_ne!(a.id, b.id);
+        assert_eq!(
+            a.settings.keyring_scope.as_deref(),
+            Some(a.id.to_string().as_str())
+        );
+        assert_eq!(
+            a.settings.bitwarden_data_dir.as_deref(),
+            Some(
+                Path::new("/data/bitwarden")
+                    .join(a.id.to_string())
+                    .as_path()
+            )
+        );
+        assert_ne!(a.settings.bitwarden_data_dir, b.settings.bitwarden_data_dir);
+    }
+
+    #[test]
+    fn a_loaded_profile_holds_no_profiles_and_is_scoped_by_its_id() {
+        let mut settings = SecretSettings::default();
+        let mut profile = SecretBackendProfile::new(
+            "Work".to_owned(),
+            SecretBackendType::Bitwarden,
+            std::path::Path::new("/data"),
+        );
+        let nested = profile.clone();
+        profile.settings.backend_profiles.push(nested);
+        profile.settings.default_profile_name = Some("Nested".to_owned());
+        profile.settings.keyring_scope = Some("something-else".to_owned());
+        let id = profile.id;
+        settings.backend_profiles.push(profile);
+
+        settings.normalize_profiles(std::path::Path::new("/data"));
+
+        let loaded = &settings.backend_profiles[0].settings;
+        assert!(loaded.backend_profiles.is_empty());
+        assert!(loaded.default_profile_name.is_none());
+        assert_eq!(loaded.keyring_scope, Some(id.to_string()));
+    }
+
+    #[test]
+    fn unlock_mode_is_not_written_while_default_and_old_files_read_as_default() {
+        let default_text = toml::to_string(&SecretSettings::default()).unwrap();
+        assert!(!default_text.contains("unlock_mode"));
+        let old: SecretSettings = toml::from_str("preferred_backend = \"bitwarden\"").unwrap();
+        assert_eq!(old.unlock_mode, crate::config::UnlockMode::OnDemand);
+
+        let manual = SecretSettings {
+            unlock_mode: crate::config::UnlockMode::Manual,
+            ..SecretSettings::default()
+        };
+        let text = toml::to_string(&manual).unwrap();
+        assert!(text.contains("unlock_mode = \"manual\""));
+        let back: SecretSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.unlock_mode, crate::config::UnlockMode::Manual);
+        assert_ne!(back, SecretSettings::default());
+    }
+
+    #[test]
+    fn for_profile_falls_back_to_the_default() {
+        let profile = work();
+        let id = profile.id;
+        let secrets = SecretSettings {
+            preferred_backend: SecretBackendType::LibSecret,
+            backend_profiles: vec![profile],
+            ..SecretSettings::default()
+        };
+        assert_eq!(
+            secrets.for_profile(Some(id)).preferred_backend,
+            SecretBackendType::Bitwarden
+        );
+        assert_eq!(
+            secrets.for_profile(None).preferred_backend,
+            SecretBackendType::LibSecret
+        );
+        // A profile removed, or made on another computer.
+        assert_eq!(
+            secrets
+                .for_profile(Some(uuid::Uuid::new_v4()))
+                .preferred_backend,
+            SecretBackendType::LibSecret
+        );
+    }
+
+    #[test]
+    fn profiles_survive_a_save_and_load() {
+        let mut settings = AppSettings::default();
+        settings.secrets.default_profile_name = Some("Home".into());
+        settings.secrets.backend_profiles.push(work());
+        let text = toml::to_string(&settings).expect("serialize");
+        let back: AppSettings = toml::from_str(&text).expect("deserialize");
+        assert_eq!(back.secrets.default_profile_name.as_deref(), Some("Home"));
+        assert_eq!(
+            back.secrets.backend_profiles,
+            settings.secrets.backend_profiles
+        );
+    }
+
+    #[test]
+    fn settings_without_profiles_write_no_profile_keys() {
+        let text = toml::to_string(&AppSettings::default()).expect("serialize");
+        assert!(!text.contains("backend_profiles"), "{text}");
+        assert!(!text.contains("keyring_scope"), "{text}");
+    }
+
+    #[test]
+    fn runtime_secrets_are_restored_for_each_profile() {
+        let mut before = SecretSettings::default();
+        let mut profile = work();
+        profile.settings.bitwarden_password = Some(SecretString::from("work-pw"));
+        before.backend_profiles.push(profile);
+        before.passbolt_passphrase = Some(SecretString::from("home-pp"));
+
+        // As collected from a dialog: entries blank.
+        let mut collected = before.clone();
+        collected.passbolt_passphrase = None;
+        collected.backend_profiles[0].settings.bitwarden_password = None;
+
+        collected.restore_runtime_secrets(&before);
+        assert_eq!(
+            collected
+                .passbolt_passphrase
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "home-pp"
+        );
+        assert_eq!(
+            collected.backend_profiles[0]
+                .settings
+                .bitwarden_password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "work-pw"
         );
     }
 }

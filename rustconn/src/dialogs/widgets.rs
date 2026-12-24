@@ -108,6 +108,24 @@ pub fn jump_host_choices(
     );
     choices
 }
+/// The rows of a Group dropdown: "(Root)" first, then every group in sidebar
+/// order, its depth shown by indentation.
+///
+/// Shared by the connection editor and the New Connection wizard, so both
+/// offer the same destinations. Groups are placed as in the sidebar, so a group
+/// whose parent is gone, or that is in a cycle of parents, has an entry too.
+#[must_use]
+pub fn group_choices(
+    groups: &[rustconn_core::models::ConnectionGroup],
+) -> Vec<(Option<uuid::Uuid>, String)> {
+    let mut choices = vec![(None, i18n("(Root)"))];
+    let groups: Vec<&rustconn_core::models::ConnectionGroup> = groups.iter().collect();
+    for (group, depth) in crate::window::tree_order::groups_by_depth(&groups) {
+        let indent = "  ".repeat(depth);
+        choices.push((Some(group.id), format!("{}{}", indent, group.name)));
+    }
+    choices
+}
 /// Whether a Jump Host dropdown position names a saved connection rather than
 /// "(None)" (index 0 of every Jump Host dropdown) or no selection.
 #[must_use]
@@ -504,10 +522,16 @@ pub mod labels {
 
 /// Builder for creating `adw::ActionRow` with a `CheckButton` suffix.
 ///
+/// # i18n
+///
+/// `title` and `subtitle` are shown **verbatim**, as for [`EntryRowBuilder`]:
+/// wrap them in `i18n()` / `i18n_f()` at the call site so `xgettext` extracts
+/// the literal.
+///
 /// # Example
 /// ```ignore
-/// let (row, checkbox) = CheckboxRowBuilder::new("Enable Feature")
-///     .subtitle("Description of the feature")
+/// let (row, checkbox) = CheckboxRowBuilder::new(i18n("Enable Feature"))
+///     .subtitle(i18n("Description of the feature"))
 ///     .active(true)
 ///     .build();
 /// group.add(&row);
@@ -520,7 +544,7 @@ pub struct CheckboxRowBuilder {
 }
 
 impl CheckboxRowBuilder {
-    /// Creates a new builder with the given title.
+    /// Creates a new builder with the given **already-translated** title.
     #[must_use]
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -530,7 +554,7 @@ impl CheckboxRowBuilder {
         }
     }
 
-    /// Sets the subtitle (description) for the row.
+    /// Sets the **already-translated** subtitle (description) for the row.
     #[must_use]
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
@@ -554,11 +578,11 @@ impl CheckboxRowBuilder {
         checkbox.set_active(self.active);
 
         let mut row_builder = adw::ActionRow::builder()
-            .title(i18n(&self.title))
+            .title(&self.title)
             .activatable_widget(&checkbox);
 
         if let Some(subtitle) = &self.subtitle {
-            row_builder = row_builder.subtitle(i18n(subtitle));
+            row_builder = row_builder.subtitle(subtitle);
         }
 
         let row = row_builder.build();
@@ -662,10 +686,16 @@ impl EntryRowBuilder {
 
 /// Builder for creating `adw::ActionRow` with a `SpinButton` suffix.
 ///
+/// # i18n
+///
+/// `title` and `subtitle` are shown **verbatim**, as for [`EntryRowBuilder`]:
+/// wrap them in `i18n()` / `i18n_f()` at the call site so `xgettext` extracts
+/// the literal.
+///
 /// # Example
 /// ```ignore
-/// let (row, spin) = SpinRowBuilder::new("Port")
-///     .subtitle("Connection port")
+/// let (row, spin) = SpinRowBuilder::new(i18n("Port"))
+///     .subtitle(i18n("Connection port"))
 ///     .range(1.0, 65535.0)
 ///     .value(22.0)
 ///     .build();
@@ -683,7 +713,7 @@ pub struct SpinRowBuilder {
 }
 
 impl SpinRowBuilder {
-    /// Creates a new builder with the given title.
+    /// Creates a new builder with the given **already-translated** title.
     #[must_use]
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -697,7 +727,7 @@ impl SpinRowBuilder {
         }
     }
 
-    /// Sets the subtitle (description) for the row.
+    /// Sets the **already-translated** subtitle (description) for the row.
     #[must_use]
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
@@ -748,16 +778,35 @@ impl SpinRowBuilder {
             .valign(gtk4::Align::Center)
             .build();
 
-        let mut row_builder = adw::ActionRow::builder().title(i18n(&self.title));
+        let mut row_builder = adw::ActionRow::builder().title(&self.title);
 
         if let Some(subtitle) = &self.subtitle {
-            row_builder = row_builder.subtitle(i18n(subtitle));
+            row_builder = row_builder.subtitle(subtitle);
         }
 
         let row = row_builder.build();
         row.add_suffix(&spin);
 
         (row, spin)
+    }
+}
+
+/// Makes a `GtkFlowBox` a layout container only.
+///
+/// Its children are columns, groups or buttons, not items to pick, but
+/// GtkFlowBox styles each child as one: a grey background under the pointer and
+/// a focus stop of its own. Hover
+/// is to be decoration of something that reacts (GNOME HIG), and these children
+/// do not, so the `layout-only` class (`assets/style.css`) drops the highlight
+/// and the children leave the focus chain to the widgets inside them.
+///
+/// Call it after the children are inserted.
+pub fn make_flow_box_layout_only(flow_box: &gtk4::FlowBox) {
+    flow_box.add_css_class("layout-only");
+    let mut child = flow_box.first_child();
+    while let Some(widget) = child {
+        widget.set_focusable(false);
+        child = widget.next_sibling();
     }
 }
 
@@ -808,10 +857,16 @@ fn string_object_expression() -> gtk4::PropertyExpression {
 
 /// Builder for creating `adw::ActionRow` with a `DropDown` suffix.
 ///
+/// # i18n
+///
+/// `title`, `subtitle` and the items are shown **verbatim**, as for
+/// [`EntryRowBuilder`]: wrap user-facing text in `i18n()` / `i18n_f()` at the
+/// call site so `xgettext` extracts the literal.
+///
 /// # Example
 /// ```ignore
-/// let (row, dropdown) = DropdownRowBuilder::new("Protocol")
-///     .subtitle("Connection protocol")
+/// let (row, dropdown) = DropdownRowBuilder::new(i18n("Protocol"))
+///     .subtitle(i18n("Connection protocol"))
 ///     .items(&["SSH", "RDP", "VNC"])
 ///     .selected(0)
 ///     .build();
@@ -826,7 +881,7 @@ pub struct DropdownRowBuilder {
 }
 
 impl DropdownRowBuilder {
-    /// Creates a new builder with the given title.
+    /// Creates a new builder with the given **already-translated** title.
     #[must_use]
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -837,7 +892,7 @@ impl DropdownRowBuilder {
         }
     }
 
-    /// Sets the subtitle (description) for the row.
+    /// Sets the **already-translated** subtitle (description) for the row.
     #[must_use]
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
@@ -869,10 +924,10 @@ impl DropdownRowBuilder {
         let dropdown = DropDown::new(Some(string_list), gtk4::Expression::NONE);
         dropdown.set_selected(self.selected);
 
-        let mut row_builder = adw::ActionRow::builder().title(i18n(&self.title));
+        let mut row_builder = adw::ActionRow::builder().title(&self.title);
 
         if let Some(subtitle) = &self.subtitle {
-            row_builder = row_builder.subtitle(i18n(subtitle));
+            row_builder = row_builder.subtitle(subtitle);
         }
 
         let row = row_builder.build();
@@ -884,10 +939,16 @@ impl DropdownRowBuilder {
 
 /// Builder for creating `adw::SwitchRow`.
 ///
+/// # i18n
+///
+/// `title` and `subtitle` are shown **verbatim**, as for [`EntryRowBuilder`]:
+/// wrap them in `i18n()` / `i18n_f()` at the call site so `xgettext` extracts
+/// the literal.
+///
 /// # Example
 /// ```ignore
-/// let switch_row = SwitchRowBuilder::new("Enable Feature")
-///     .subtitle("Description of the feature")
+/// let switch_row = SwitchRowBuilder::new(i18n("Enable Feature"))
+///     .subtitle(i18n("Description of the feature"))
 ///     .active(true)
 ///     .build();
 /// group.add(&switch_row);
@@ -900,7 +961,7 @@ pub struct SwitchRowBuilder {
 }
 
 impl SwitchRowBuilder {
-    /// Creates a new builder with the given title.
+    /// Creates a new builder with the given **already-translated** title.
     #[must_use]
     pub fn new(title: impl Into<String>) -> Self {
         Self {
@@ -910,7 +971,7 @@ impl SwitchRowBuilder {
         }
     }
 
-    /// Sets the subtitle (description) for the row.
+    /// Sets the **already-translated** subtitle (description) for the row.
     #[must_use]
     pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
         self.subtitle = Some(subtitle.into());
@@ -930,11 +991,11 @@ impl SwitchRowBuilder {
     #[must_use]
     pub fn build(self) -> adw::SwitchRow {
         let mut builder = adw::SwitchRow::builder()
-            .title(i18n(&self.title))
+            .title(&self.title)
             .active(self.active);
 
         if let Some(subtitle) = &self.subtitle {
-            builder = builder.subtitle(i18n(subtitle));
+            builder = builder.subtitle(subtitle);
         }
 
         builder.build()
@@ -1051,59 +1112,47 @@ pub mod highlight_fields {
     }
 }
 
-/// Adds a "Select KeePass Database" file-picker button to `row`, writing the
-/// chosen `.kdbx` path into the row (issue #411).
+/// Opens the "Select KeePass Database" file chooser over the window of
+/// `anchor` and passes the chosen local `.kdbx` path to `on_pick` (issue #411).
 ///
-/// Shared by the connection editor and the group editor so both KeePass
-/// Database rows pick a file the same way.
-pub fn add_kdbx_browse_suffix(row: &adw::EntryRow) {
-    let button = Button::builder()
-        .icon_name("document-open-symbolic")
-        .tooltip_text(i18n("Select KeePass Database"))
-        .valign(gtk4::Align::Center)
-        .css_classes(["flat"])
+/// Shared by the connection editor and the group editor, through the backend
+/// choice, so both pick a database file the same way.
+pub fn choose_kdbx_file(
+    anchor: &impl IsA<gtk4::Widget>,
+    on_pick: impl Fn(std::path::PathBuf) + 'static,
+) {
+    let filter = gtk4::FileFilter::new();
+    filter.add_pattern("*.kdbx");
+    filter.set_name(Some(&i18n("KeePass Database (*.kdbx)")));
+    let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk4::FileDialog::builder()
+        .title(i18n("Select KeePass Database"))
+        .modal(true)
+        .filters(&filters)
+        .default_filter(&filter)
         .build();
-    button.update_property(&[gtk4::accessible::Property::Label(&i18n(
-        "Select KeePass Database",
-    ))]);
-    row.add_suffix(&button);
-
-    let row = row.clone();
-    button.connect_clicked(move |button| {
-        let filter = gtk4::FileFilter::new();
-        filter.add_pattern("*.kdbx");
-        filter.set_name(Some(&i18n("KeePass Database (*.kdbx)")));
-        let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
-        filters.append(&filter);
-        let dialog = gtk4::FileDialog::builder()
-            .title(i18n("Select KeePass Database"))
-            .modal(true)
-            .filters(&filters)
-            .default_filter(&filter)
-            .build();
-        let Some(window) = button
-            .root()
-            .and_then(|r| r.downcast::<gtk4::Window>().ok())
-        else {
-            tracing::warn!("KeePass database picker: button has no window root");
-            return;
-        };
-        let row = row.clone();
-        dialog.open(
-            Some(&window),
-            gtk4::gio::Cancellable::NONE,
-            move |result| match result {
-                Ok(file) => {
-                    if let Some(path) = file.path() {
-                        row.set_text(&path.to_string_lossy());
-                    } else {
-                        tracing::warn!("KeePass database picker: chosen file has no local path");
-                    }
+    let Some(window) = anchor
+        .root()
+        .and_then(|r| r.downcast::<gtk4::Window>().ok())
+    else {
+        tracing::warn!("KeePass database picker: anchor has no window root");
+        return;
+    };
+    dialog.open(
+        Some(&window),
+        gtk4::gio::Cancellable::NONE,
+        move |result| match result {
+            Ok(file) => {
+                if let Some(path) = file.path() {
+                    on_pick(path);
+                } else {
+                    tracing::warn!("KeePass database picker: chosen file has no local path");
                 }
-                Err(e) => tracing::debug!(error = %e, "KeePass database picker closed"),
-            },
-        );
-    });
+            }
+            Err(e) => tracing::debug!(error = %e, "KeePass database picker closed"),
+        },
+    );
 }
 
 /// Marker function for xgettext to discover dialog header button labels.
@@ -1123,24 +1172,6 @@ fn _i18n_markers() {
     i18n("Send");
     i18n("Use Template");
     i18n("Done");
-
-    // Rows built through `SwitchRowBuilder`, whose `build()` calls `i18n()` on a
-    // *variable* — so `xgettext` sees nothing at the call site and these msgids
-    // were absent from all 16 catalogues while rendering through gettext at
-    // runtime, which is to say rendering in English forever. Same class of rot
-    // as the seven strings 0.20.0 recovered, and `check-potfiles.sh` cannot
-    // catch it: the file is listed, it is the string that is invisible.
-    //
-    // The Web connection panel is the builder's only caller. Adding the
-    // floating-toolbar row (issue #260) is what surfaced it.
-    i18n("JavaScript");
-    i18n("Enable or disable JavaScript execution in the embedded browser");
-    i18n("Navigation Toolbar");
-    i18n(
-        "Turn off to remove the floating toolbar and its reveal arrow. Keyboard shortcuts for back, forward, reload and zoom still work.",
-    );
-    i18n("Private / Incognito Mode");
-    i18n("Open URL in a private browsing window (Firefox, Chrome, Brave)");
 }
 
 #[cfg(test)]

@@ -152,7 +152,15 @@ impl MetricsParser {
     ///
     /// Returns [`MonitoringError::ParseError`] if any section is missing
     /// or contains unparseable data.
+    ///
+    /// Returns [`MonitoringError::UnsupportedOs`] when the host answered but
+    /// has no `/proc` at all (Windows OpenSSH, BSD, macOS): neither the
+    /// `/proc/stat` nor the `/proc/meminfo` section holds data, and asking
+    /// again cannot change that.
     pub fn parse(output: &str) -> MonitoringResult<ParsedMetrics> {
+        if Self::lacks_procfs(output) {
+            return Err(MonitoringError::UnsupportedOs);
+        }
         let cpu = Self::parse_proc_stat(output)?;
         let memory = Self::parse_meminfo(output)?;
         let load_average = Self::parse_loadavg(output).unwrap_or_default();
@@ -351,6 +359,21 @@ impl MetricsParser {
         Some(output[start_idx..end_idx].trim())
     }
 
+    /// Whether both `/proc` sections came back without their data.
+    ///
+    /// Only a reply that carries the markers counts: garbage without them is
+    /// a transport problem, reported as a parse error and retried.
+    fn lacks_procfs(output: &str) -> bool {
+        let stat = Self::section(output, "---RUSTCONN_PROC_STAT---", "---RUSTCONN_MEMINFO---");
+        let meminfo = Self::section(output, "---RUSTCONN_MEMINFO---", "---RUSTCONN_LOADAVG---");
+        match (stat, meminfo) {
+            (Some(stat), Some(meminfo)) => {
+                !stat.lines().any(|l| l.starts_with("cpu ")) && !meminfo.contains("MemTotal:")
+            }
+            _ => false,
+        }
+    }
+
     /// Parses the first line of `/proc/stat` into a [`CpuSnapshot`].
     ///
     /// Format: `cpu  user nice system idle iowait irq softirq steal ...`
@@ -467,6 +490,12 @@ impl MetricsParser {
     /// filtered here instead of in the command. Snap loop devices (`/snap/`)
     /// are filtered out too. `/rom` is OpenWrt's read-only squashfs; the
     /// writable space is `/` (overlayfs) and `/overlay`.
+    ///
+    /// Container runtimes mount a filesystem per container and per pod
+    /// volume: on a Kubernetes or Docker host `df` lists dozens of overlay
+    /// root filesystems, `shm` mounts and projected-volume tmpfs, all of them
+    /// views of disks already listed. Those are dropped by
+    /// [`Self::is_container_mount`].
     fn parse_df(output: &str) -> MonitoringResult<Vec<DiskMetrics>> {
         let section = Self::section(output, "---RUSTCONN_DF---", "---RUSTCONN_END---")
             .ok_or_else(|| MonitoringError::ParseError("Missing df section".into()))?;
@@ -485,6 +514,9 @@ impl MetricsParser {
             }
 
             let mount_point = parts[5];
+            if Self::is_container_mount(parts[0], mount_point) {
+                continue;
+            }
 
             if matches!(mount_point, "/dev" | "/proc" | "/sys" | "/run" | "/rom")
                 || mount_point.starts_with("/dev/")
@@ -530,6 +562,25 @@ impl MetricsParser {
         });
 
         Ok(disks)
+    }
+
+    /// Whether a `df` row is a container runtime's mount rather than a disk.
+    ///
+    /// `/` is always kept: an overlay root is the host's own disk on OpenWrt
+    /// and inside a container. `/run/media/` holds removable media.
+    fn is_container_mount(filesystem: &str, mount_point: &str) -> bool {
+        const RUNTIME_DIRS: &[&str] = &[
+            "/var/lib/kubelet/",
+            "/var/lib/docker/",
+            "/var/lib/containers/",
+            "/var/lib/rancher/",
+        ];
+        if mount_point == "/" {
+            return false;
+        }
+        matches!(filesystem, "overlay" | "shm" | "nsfs")
+            || (mount_point.starts_with("/run/") && !mount_point.starts_with("/run/media/"))
+            || RUNTIME_DIRS.iter().any(|dir| mount_point.starts_with(dir))
     }
 
     /// Parses `/proc/loadavg` for load averages and process counts.
@@ -772,6 +823,24 @@ SwapFree:        3072000 kB
     }
 
     #[test]
+    fn a_host_without_procfs_is_unsupported() {
+        // Windows OpenSSH runs the command, prints the markers and an error
+        // for every /proc read.
+        let output = "---RUSTCONN_PROC_STAT---\nhead : The term 'head' is not recognized\n\
+            ---RUSTCONN_MEMINFO---\ngrep : The term 'grep' is not recognized\n\
+            ---RUSTCONN_LOADAVG---\n---RUSTCONN_NET_DEV---\n---RUSTCONN_DF---\n---RUSTCONN_END---";
+        assert!(matches!(
+            MetricsParser::parse(output),
+            Err(MonitoringError::UnsupportedOs)
+        ));
+        // A reply with no markers at all stays a retryable parse error.
+        assert!(matches!(
+            MetricsParser::parse("garbage output"),
+            Err(MonitoringError::ParseError(_))
+        ));
+    }
+
+    #[test]
     fn test_parse_missing_section() {
         let result = MetricsParser::parse("garbage output");
         assert!(result.is_err());
@@ -857,6 +926,39 @@ overlayfs:/overlay        14608    1240     13368       8% /
         // The read-only squashfs is not a free-space metric.
         assert!(result.disks.iter().all(|d| d.mount_point != "/rom"));
         assert!(result.disks.iter().any(|d| d.mount_point == "/overlay"));
+    }
+
+    #[test]
+    fn test_parse_df_drops_container_mounts() {
+        let output = "\
+---RUSTCONN_PROC_STAT---
+cpu  100 0 50 800 50 0 0 0 0 0
+---RUSTCONN_MEMINFO---
+MemTotal:        8000000 kB
+MemAvailable:    4000000 kB
+---RUSTCONN_LOADAVG---
+0.00 0.00 0.00 1/100 1234
+---RUSTCONN_NET_DEV---
+  eth0: 1000 10 0 0 0 0 0 0 500 8 0 0 0 0 0 0
+---RUSTCONN_DF---
+/dev/sda2               61611820 19514516 38934724      34% /
+/dev/sda1                1046508     6220  1040288       1% /boot/efi
+/dev/sdb1              103081248 10000000 87821048      11% /data
+tmpfs                    1638400     2000  1636400       1% /run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/abc/shm
+shm                        65536        0    65536       0% /run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/def/shm
+overlay                 61611820 19514516 38934724      34% /run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/abc/rootfs
+tmpfs                   16023356       12 16023344       1% /var/lib/kubelet/pods/0f6c/volumes/kubernetes.io~projected/kube-api-access-x
+overlay                 61611820 19514516 38934724      34% /var/lib/docker/overlay2/abc/merged
+/dev/sdc1               30000000  1000000 29000000       4% /run/media/user/USB
+---RUSTCONN_END---
+";
+        let result = MetricsParser::parse(output).unwrap();
+        let mounts: Vec<&str> = result
+            .disks
+            .iter()
+            .map(|d| d.mount_point.as_str())
+            .collect();
+        assert_eq!(mounts, ["/", "/boot/efi", "/data", "/run/media/user/USB"]);
     }
 
     #[test]

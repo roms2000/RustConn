@@ -440,9 +440,10 @@ fn append_template_row(list: &ListBox, template: &ConnectionTemplate) {
     hbox.set_margin_start(12);
     hbox.set_margin_end(12);
 
-    let icon_name = rustconn_core::get_protocol_icon(template.protocol);
-    let icon = gtk4::Image::from_icon_name(icon_name);
-    hbox.append(&icon);
+    hbox.append(&crate::icon_render::template_icon(
+        template.icon.as_deref(),
+        rustconn_core::get_protocol_icon(template.protocol),
+    ));
 
     let info_box = GtkBox::new(Orientation::Vertical, 2);
     info_box.set_hexpand(true);
@@ -450,6 +451,7 @@ fn append_template_row(list: &ListBox, template: &ConnectionTemplate) {
     let name_label = Label::builder()
         .label(&template.name)
         .halign(gtk4::Align::Start)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["heading"])
         .build();
     info_box.append(&name_label);
@@ -471,6 +473,7 @@ fn append_template_row(list: &ListBox, template: &ConnectionTemplate) {
     let details_label = Label::builder()
         .label(&details)
         .halign(gtk4::Align::Start)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["dim-label"])
         .build();
     info_box.append(&details_label);

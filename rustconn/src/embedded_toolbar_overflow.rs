@@ -1,13 +1,15 @@
-//! Adaptive toolbar overflow for embedded protocol viewers.
+//! Adaptive toolbar overflow and auto-hide for embedded protocol viewers.
 //!
-//! Embedded RDP/VNC/SPICE widgets build a horizontal `embedded-toolbar`
-//! [`gtk4::Box`]; the embedded Web viewer builds an equivalent navigation
-//! toolbar. In a narrow split panel — or a small/narrow application window —
-//! that toolbar clips. [`ToolbarOverflow`] watches the viewer's width and, once
-//! the toolbar no longer fits, folds the *secondary* actions into a "⋯" overflow
-//! [`gtk4::MenuButton`] popover while the *primary* actions (Fit resolution,
-//! Ctrl+Alt+Del; Back/Forward/Reload and the URL bar for Web) stay directly
-//! reachable.
+//! [`ToolbarAutoHide`] reveals and hides the floating toolbar of every embedded
+//! viewer — RDP, VNC and Web. The RDP and VNC bar itself, with its own folding
+//! into the More menu, is [`SessionToolbar`](crate::embedded_session_toolbar::SessionToolbar).
+//!
+//! [`ToolbarOverflow`] serves the embedded Web viewer's navigation toolbar. In
+//! a narrow split panel — or a small/narrow application window — that toolbar
+//! clips. [`ToolbarOverflow`] watches the viewer's width and, once the toolbar
+//! no longer fits, folds the *secondary* actions into a "⋯" overflow
+//! [`gtk4::MenuButton`] popover while the *primary* actions
+//! (Back/Forward/Reload and the URL bar) stay directly reachable.
 //!
 //! "No longer fits" is *measured*, not guessed. Each viewer used to pass a
 //! hand-tuned pixel breakpoint, and all three were stale: `ToolbarAutoHide`
@@ -41,7 +43,7 @@ use rustconn_core::config::SessionToolbarHandlePosition;
 /// Logical `Start`/`End`; the handle's direction is pinned to LTR at attach time
 /// (see [`ToolbarAutoHide::attach`]) so "top left" stays on the left in a
 /// right-to-left locale, where a bare Start would swap to the right.
-fn handle_halign(position: SessionToolbarHandlePosition) -> gtk4::Align {
+pub(crate) fn handle_halign(position: SessionToolbarHandlePosition) -> gtk4::Align {
     match position {
         SessionToolbarHandlePosition::TopCentre | SessionToolbarHandlePosition::BottomCentre => {
             gtk4::Align::Center
@@ -53,6 +55,27 @@ fn handle_halign(position: SessionToolbarHandlePosition) -> gtk4::Align {
             gtk4::Align::End
         }
     }
+}
+
+/// Turns the handle's logical side into the physical one, as the handle
+/// itself does by pinning its direction to left-to-right: "top left" stays on
+/// the left in a right-to-left locale. The bar keeps the locale's direction
+/// for its buttons, so only its side is swapped here.
+fn physical_halign(align: gtk4::Align) -> gtk4::Align {
+    if Widget::default_direction() != gtk4::TextDirection::Rtl {
+        return align;
+    }
+    match align {
+        gtk4::Align::Start => gtk4::Align::End,
+        gtk4::Align::End => gtk4::Align::Start,
+        other => other,
+    }
+}
+
+/// The horizontal side a hugging toolbar revealer takes: the side its handle
+/// sits on (see [`handle_halign`]), as a physical left, centre or right.
+pub(crate) fn toolbar_halign(position: SessionToolbarHandlePosition) -> gtk4::Align {
+    physical_halign(handle_halign(position))
 }
 
 /// Maps a handle position to the vertical alignment of its edge — the edge the
@@ -74,6 +97,60 @@ fn handle_valign(position: SessionToolbarHandlePosition) -> gtk4::Align {
 /// natural + this margin — stop the overflow button flapping when a resize drag
 /// settles right on the breakpoint.
 const OVERFLOW_HYSTERESIS_PX: i32 = 48;
+
+/// Calls `on_change` after the window `widget` sits in gains or loses the
+/// `.compact` or `.compact-manual` class.
+///
+/// Those classes resize every toolbar button through CSS, so the width a bar
+/// needs changes without the viewer being resized, and a layout worked out
+/// under the old density stays wrong until the next resize. The watch follows
+/// the widget: it connects to the window while `widget` is mapped and lets go
+/// when it is unmapped, so a viewer that moves to a detached window follows
+/// that window's class. `on_change` runs from an idle callback, after the
+/// class change has settled.
+pub(crate) fn watch_compact_class(widget: &impl IsA<Widget>, on_change: impl Fn() + 'static) {
+    let on_change = Rc::new(on_change);
+    let connected: Rc<RefCell<Option<(glib::WeakRef<Widget>, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(None));
+
+    let slot = Rc::clone(&connected);
+    widget.as_ref().connect_map(move |widget| {
+        let Some(root) = widget.root().map(|root| root.upcast::<Widget>()) else {
+            return;
+        };
+        let last = Cell::new(compact_state(&root));
+        let on_change = Rc::clone(&on_change);
+        let handler = root.connect_notify_local(Some("css-classes"), move |root, _| {
+            let now = compact_state(root);
+            if last.replace(now) != now {
+                let on_change = Rc::clone(&on_change);
+                glib::idle_add_local_once(move || on_change());
+            }
+        });
+        if let Some((old, id)) = slot.borrow_mut().replace((root.downgrade(), handler))
+            && let Some(old) = old.upgrade()
+        {
+            old.disconnect(id);
+        }
+    });
+
+    let slot = connected;
+    widget.as_ref().connect_unmap(move |_| {
+        if let Some((window, id)) = slot.borrow_mut().take()
+            && let Some(window) = window.upgrade()
+        {
+            window.disconnect(id);
+        }
+    });
+}
+
+/// Whether `window` carries `.compact` and `.compact-manual`.
+fn compact_state(window: &Widget) -> (bool, bool) {
+    (
+        window.has_css_class("compact"),
+        window.has_css_class("compact-manual"),
+    )
+}
 
 /// Adaptive overflow controller for an `embedded-toolbar` box.
 ///
@@ -155,6 +232,21 @@ impl ToolbarOverflow {
         resize_source.connect_resize(move |_, width, _| {
             this.update(width);
         });
+        self.update_on_compact_change(resize_source);
+    }
+
+    /// Re-measures when the window's density class changes, since the buttons
+    /// resize without the viewer doing so.
+    fn update_on_compact_change(self: &Rc<Self>, resize_source: &impl IsA<Widget>) {
+        let this = Rc::clone(self);
+        let source = resize_source.as_ref().downgrade();
+        watch_compact_class(resize_source, move || {
+            if let Some(source) = source.upgrade()
+                && source.width() > 0
+            {
+                this.update(source.width());
+            }
+        });
     }
 
     /// Wires the width watch to any widget, for viewers with no drawing area.
@@ -181,6 +273,7 @@ impl ToolbarOverflow {
             }
             glib::ControlFlow::Continue
         });
+        self.update_on_compact_change(resize_source);
     }
 
     /// Collapses or expands the secondary actions for the viewer's current `width`.
@@ -189,7 +282,7 @@ impl ToolbarOverflow {
             return;
         }
 
-        // `width` is the viewer's width, which the toolbar spans; its own
+        // `width` is the viewer's width, the most the toolbar can take; its own
         // margins are inside that number and unavailable to the children.
         let available_px = width - self.toolbar.margin_start() - self.toolbar.margin_end();
         let needed_px = self.expanded_natural_px();
@@ -334,10 +427,11 @@ impl ToolbarAutoHide {
         // The GNOME HIG minimum tap target, stated here rather than in CSS so
         // there is one number to find. The stylesheet only paints the handle.
         reveal_button.set_size_request(TOUCH_TARGET_PX, TOUCH_TARGET_PX);
-        // Top-CENTRE is the default. The session toolbar reveals as a full-width
-        // strip across the top edge, so its handle belongs at the centre of that
-        // edge where users look for it. That is safe because the split adapter's pane
-        // controls (close / detach / reconnect) no longer share the top edge —
+        // Top-CENTRE is the default. The session toolbar reveals along the top
+        // edge (on the handle's side in all three viewers),
+        // and users look for its handle at the centre of that edge. That is safe
+        // because the split adapter's pane controls (close / detach / reconnect)
+        // no longer share the top edge —
         // they were moved to the vertical centre of the RIGHT edge (see
         // `panel_corner_buttons_autohide` in split_view/adapter.rs) precisely so
         // the top edge is the session toolbar's alone, in both split and
@@ -558,8 +652,8 @@ impl ToolbarAutoHide {
     /// place means a new reveal path cannot reintroduce that.
     ///
     /// While hidden the revealer must be pass-through: it is an overlay child
-    /// spanning the top of the viewer, and otherwise it would swallow input
-    /// meant for the remote desktop or the web page beneath it.
+    /// on an edge of the viewer, and otherwise it would swallow input meant
+    /// for the remote desktop or the web page beneath it.
     fn update_reveal_button(&self) {
         let toolbar_visible = self.revealer.reveals_child();
         self.reveal_button
@@ -640,4 +734,78 @@ pub(crate) fn contains_active_menu(widget: &Widget) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use gtk4::prelude::*;
+
+    /// The overlay a viewer's floating toolbar sits in, and the toolbar's revealer.
+    fn floating_toolbar(viewer: &gtk4::Box) -> (gtk4::Overlay, gtk4::Revealer) {
+        let overlay = viewer
+            .first_child()
+            .and_downcast::<gtk4::Overlay>()
+            .expect("a viewer's first child is the overlay over its drawing area");
+        let mut child = overlay.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Ok(revealer) = widget.downcast::<gtk4::Revealer>() {
+                return (overlay, revealer);
+            }
+        }
+        panic!("the viewer's overlay holds no toolbar revealer");
+    }
+
+    /// A click beside the session toolbar's buttons belongs to the remote
+    /// desktop. While the toolbar is shown its revealer is targetable, and GTK
+    /// hands it every click inside its allocation that misses a button, so the
+    /// revealer must be no wider than the toolbar needs, in the RDP and the VNC
+    /// viewer alike. Only a manual click shows the click itself reaching the
+    /// session; this pins the geometry that decides where it goes.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn the_session_toolbar_leaves_the_rest_of_its_edge_to_the_remote_desktop() {
+        const WIDTH: i32 = 1600;
+        const HEIGHT: i32 = 900;
+        if libadwaita::init().is_err() {
+            return;
+        }
+        let rdp = crate::embedded_rdp::EmbeddedRdpWidget::new();
+        let vnc = crate::embedded_vnc::EmbeddedVncWidget::new();
+        let mut too_wide = Vec::new();
+        for (name, viewer) in [("RDP", rdp.widget()), ("VNC", vnc.widget())] {
+            let (overlay, revealer) = floating_toolbar(viewer);
+            let toolbar = revealer.child().expect("the revealer holds the toolbar");
+            // Shown, as when a click beside it can go astray. An unmapped
+            // revealer skips the crossfade and reveals its child at once.
+            revealer.set_reveal_child(true);
+            viewer.measure(gtk4::Orientation::Horizontal, -1);
+            viewer.measure(gtk4::Orientation::Vertical, WIDTH);
+            viewer.allocate(WIDTH, HEIGHT, -1, None);
+            assert_eq!(
+                overlay.width(),
+                WIDTH,
+                "{name}: the viewer is laid out at the test width"
+            );
+            // What the toolbar needs, its margins included.
+            let (_, needed, _, _) = toolbar.measure(gtk4::Orientation::Horizontal, -1);
+            assert!(
+                (1..WIDTH).contains(&needed),
+                "{name}: the test width leaves room beside the toolbar ({needed} px)"
+            );
+            let strip = revealer
+                .compute_bounds(&overlay)
+                .expect("the revealer is laid out in the overlay");
+            if f64::from(strip.width()) > f64::from(needed) + 0.5 {
+                too_wide.push(format!(
+                    "{name}: {} px for a {needed} px toolbar",
+                    strip.width()
+                ));
+            }
+        }
+        assert!(
+            too_wide.is_empty(),
+            "the toolbar's strip must not reach past the toolbar into the remote desktop: {too_wide:?}"
+        );
+    }
 }

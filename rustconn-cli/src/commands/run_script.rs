@@ -31,11 +31,73 @@ use uuid::Uuid;
 
 use super::group::find_group;
 use crate::error::CliError;
-use crate::util::{Confirmation, confirm_on_terminal, create_config_manager, find_connection};
+use crate::util::{
+    Confirmation, confirm_on_terminal, create_config_manager, find_connection_exact,
+};
+
+/// How a run reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunOutput {
+    /// Each host's output lines, prefixed with its name.
+    Text,
+    /// One JSON document at the end.
+    Json,
+}
+
+/// What a run executes: a script file, or the one command `run-command` was
+/// given, which runs as a one-line bash script.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ScriptSource<'a> {
+    File(&'a Path),
+    Command(&'a str),
+}
+
+impl ScriptSource<'_> {
+    /// What the run calls itself in messages: a script or a command.
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::File(_) => "script",
+            Self::Command(_) => "command",
+        }
+    }
+
+    /// The command the user typed, for messages: `run-script` or `run-command`.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::File(_) => "run-script",
+            Self::Command(_) => "run-command",
+        }
+    }
+
+    /// The script's bytes and kind, and how to name it to the user.
+    fn load(self) -> Result<(Vec<u8>, ScriptKind, String), CliError> {
+        match self {
+            Self::File(path) => {
+                let script = remote_script::load_script(path)
+                    .map_err(|e| CliError::Config(format!("{}: {e}", path.display())))?;
+                Ok((
+                    script,
+                    ScriptKind::of_path(path),
+                    path.display().to_string(),
+                ))
+            }
+            Self::Command(command) => {
+                if command.trim().is_empty() {
+                    return Err(CliError::Config("The command is empty".to_string()));
+                }
+                Ok((
+                    format!("{command}\n").into_bytes(),
+                    ScriptKind::Bash,
+                    command.to_string(),
+                ))
+            }
+        }
+    }
+}
 
 /// What to run and where.
 pub(super) struct RunScriptParams<'a> {
-    pub script: &'a Path,
+    pub script: ScriptSource<'a>,
     pub connections: &'a [String],
     pub groups: &'a [String],
     pub parallel: usize,
@@ -52,6 +114,9 @@ pub(super) struct RunScriptParams<'a> {
     /// ([`HopHostKeys::AcceptNew`], `--accept-new-host-keys`), which the
     /// target then does too.
     pub host_keys: HopHostKeys,
+    /// The hosts' output lines, or with `--format json` one JSON document on
+    /// stdout instead (see [`RunReport`]).
+    pub output: RunOutput,
 }
 
 /// Runs a local script on the named connections and groups.
@@ -71,8 +136,7 @@ pub(super) fn cmd_run_script(
             "Name at least one target with --on or --group".to_string(),
         ));
     }
-    let script = remote_script::load_script(params.script)
-        .map_err(|e| CliError::Config(format!("{}: {e}", params.script.display())))?;
+    let (script, kind, label) = params.script.load()?;
 
     let config_manager = create_config_manager(config_path)?;
     let connections = config_manager
@@ -85,19 +149,18 @@ pub(super) fn cmd_run_script(
 
     let mut selected = Vec::new();
     for reference in params.connections {
-        selected.push(find_connection(&connections, reference)?.id);
+        selected.push(find_connection_exact(&connections, reference)?.id);
     }
     for reference in params.groups {
         selected.push(find_group(&groups, reference)?.id);
     }
-    let kind = ScriptKind::of_path(params.script);
     if kind == ScriptKind::Rsc {
         // A session script waits for prompts and answers questions; that is a
         // GUI run, where each host gets an interactive shell and one dialog
         // answers a question for the whole fleet.
         return Err(CliError::Config(format!(
             "{}: run-script does not run .rsc session scripts; use Run Local Script in the GUI",
-            params.script.display()
+            label
         )));
     }
     let protocol = match kind {
@@ -118,25 +181,16 @@ pub(super) fn cmd_run_script(
     }
 
     // Resolved before the prompt, so it lists only the hosts that will run.
-    let (runnable, left_out) = leave_out_ask_hosts(&targets.hosts, &settings.global_variables);
+    let (runnable, mut skipped) = leave_out_ask_hosts(&targets.hosts, &settings.global_variables);
+    // A host or user name that reads as an ssh option is refused here, as
+    // `connect` and `sftp` refuse it, before anything starts.
+    let (runnable, refused) = leave_out_dash_hosts(runnable);
+    let refused_count = refused.len();
+    skipped.extend(refused);
+    let left_out = skipped.len();
 
-    if !params.assume_yes && !runnable.is_empty() {
-        let names: Vec<&str> = runnable.iter().map(|c| c.name.as_str()).collect();
-        eprintln!("Hosts: {}", names.join(", "));
-        let prompt = format!(
-            "Run '{}' on {} host(s)?",
-            params.script.display(),
-            names.len()
-        );
-        match confirm_on_terminal(&prompt) {
-            Confirmation::Confirmed => {}
-            Confirmation::Declined => return Ok(()),
-            Confirmation::NotInteractive => {
-                return Err(CliError::Config(
-                    "Refusing to run without confirmation; pass --yes".to_string(),
-                ));
-            }
-        }
+    if !params.assume_yes && !runnable.is_empty() && !confirmed(&label, &runnable)? {
+        return Ok(());
     }
 
     let timeout_secs = settings.connection.port_check_timeout_secs;
@@ -175,25 +229,247 @@ pub(super) fn cmd_run_script(
         remote_script::run_script(&script, &hosts, &options, &sink);
     });
 
-    let succeeded = print_events(&receiver, &names, params.quiet);
+    let json = params.output == RunOutput::Json;
+    let (succeeded, results) = print_events(&receiver, &names, params.quiet, json);
     let _ = worker.join();
-    run_result(succeeded, total, params.quiet)
+    let ran = left_out == 0 && results.iter().all(|r| r.outcome.is_some_and(command_ran));
+    if json {
+        print_json_report(&RunReport::new(&names, results, &skipped))?;
+    }
+    let outcome = RunTally {
+        succeeded,
+        total,
+        refused: refused_count,
+        command_ran: ran,
+    };
+    run_result(&outcome, params.quiet, params.script.noun())
+}
+
+/// A host that did not run, by name, with its outcome in the JSON report.
+type SkippedHost = (String, &'static str);
+
+/// The hosts whose host or user name does not read as an ssh option, and the
+/// ones refused. Each refusal is said on stderr, `--quiet` or not.
+fn leave_out_dash_hosts(hosts: Vec<Connection>) -> (Vec<Connection>, Vec<SkippedHost>) {
+    let mut refused = Vec::new();
+    let kept: Vec<Connection> = hosts
+        .into_iter()
+        .filter(|c| {
+            crate::util::refuse_dash_target(c)
+                .map_err(|_| {
+                    eprintln!(
+                        "[{}] refused: the host or user name starts with a dash, so it was not used",
+                        c.name
+                    );
+                    refused.push((c.name.clone(), "refused"));
+                })
+                .is_ok()
+        })
+        .collect();
+    (kept, refused)
+}
+
+/// How a run ended, for [`run_result`].
+struct RunTally {
+    succeeded: usize,
+    /// Hosts asked for, the ones left out or refused included.
+    total: usize,
+    /// Hosts refused for a dash-leading host or user name.
+    refused: usize,
+    /// The script ran on every host that failed.
+    command_ran: bool,
+}
+
+/// Whether the script got to run on the host, whatever came of it.
+const fn command_ran(outcome: ScriptOutcome) -> bool {
+    matches!(
+        outcome,
+        ScriptOutcome::Succeeded
+            | ScriptOutcome::ScriptFailed { .. }
+            | ScriptOutcome::StepFailed
+            | ScriptOutcome::TimedOut
+    )
+}
+
+/// Asks on the terminal before running `what` on `runnable`; `Ok(false)` when
+/// the answer is no.
+///
+/// # Errors
+///
+/// Returns [`CliError::Refused`] (exit code 1) with no terminal to ask on:
+/// `--yes` is needed.
+fn confirmed(what: &str, runnable: &[Connection]) -> Result<bool, CliError> {
+    let names: Vec<&str> = runnable.iter().map(|c| c.name.as_str()).collect();
+    eprintln!("Hosts: {}", names.join(", "));
+    let prompt = format!("Run '{what}' on {} host(s)?", names.len());
+    match confirm_on_terminal(&prompt) {
+        Confirmation::Confirmed => Ok(true),
+        Confirmation::Declined => Ok(false),
+        Confirmation::NotInteractive => Err(CliError::refused_config(
+            "Refusing to run without confirmation; pass --yes",
+        )),
+    }
+}
+
+fn print_json_report(report: &RunReport<'_>) -> Result<(), CliError> {
+    let text = serde_json::to_string_pretty(&report.to_json())
+        .map_err(|e| CliError::Config(format!("Failed to serialize JSON: {e}")))?;
+    println!("{text}");
+    Ok(())
+}
+
+/// What one host did, for `--format json`.
+#[derive(Debug, Default, Clone)]
+struct HostResult {
+    outcome: Option<ScriptOutcome>,
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+    truncated: bool,
+    /// Why the host's client could not start, when it did not.
+    error: Option<String>,
+}
+
+/// The result of a `run-script --format json` run.
+struct RunReport<'a> {
+    names: &'a [String],
+    results: Vec<HostResult>,
+    left_out: &'a [SkippedHost],
+}
+
+impl<'a> RunReport<'a> {
+    fn new(names: &'a [String], results: Vec<HostResult>, left_out: &'a [SkippedHost]) -> Self {
+        Self {
+            names,
+            results,
+            left_out,
+        }
+    }
+
+    /// `{"hosts": [{name, outcome, exit_code, timed_out, stdout, stderr,
+    /// output_truncated, error}], "succeeded", "total", "left_out"}`.
+    ///
+    /// A host left out before the run is in `hosts` too, after the ones that
+    /// ran, with the outcome `left_out` (a variable that asks for its value)
+    /// or `refused` (a host or user name starting with a dash) and no exit
+    /// code; `left_out` counts them.
+    ///
+    /// `exit_code` is the script's own status: 0 on success, `null` when the
+    /// script never ran to an exit (connection failed, timed out, cancelled,
+    /// not started, killed by a signal). `stdout` and `stderr` hold the lines
+    /// as RustConn read them (control characters removed); `stderr` also holds
+    /// the messages of `ssh` itself.
+    fn to_json(&self) -> serde_json::Value {
+        let hosts: Vec<serde_json::Value> = self
+            .names
+            .iter()
+            .zip(&self.results)
+            .map(|(name, r)| {
+                let exit_code = match r.outcome {
+                    Some(ScriptOutcome::Succeeded) => Some(0),
+                    Some(ScriptOutcome::ScriptFailed { code }) => code,
+                    _ => None,
+                };
+                serde_json::json!({
+                    "name": name,
+                    "outcome": r.outcome.map_or("unknown", outcome_key),
+                    "exit_code": exit_code,
+                    "timed_out": r.outcome == Some(ScriptOutcome::TimedOut),
+                    "stdout": r.stdout.join("\n"),
+                    "stderr": r.stderr.join("\n"),
+                    "output_truncated": r.truncated,
+                    "error": r.error,
+                })
+            })
+            .chain(self.left_out.iter().map(|(name, outcome)| {
+                serde_json::json!({
+                    "name": name,
+                    "outcome": outcome,
+                    "exit_code": null,
+                    "timed_out": false,
+                    "stdout": "",
+                    "stderr": "",
+                    "output_truncated": false,
+                    "error": null,
+                })
+            }))
+            .collect();
+        let succeeded = self
+            .results
+            .iter()
+            .filter(|r| r.outcome == Some(ScriptOutcome::Succeeded))
+            .count();
+        serde_json::json!({
+            "hosts": hosts,
+            "succeeded": succeeded,
+            "total": self.names.len() + self.left_out.len(),
+            "left_out": self.left_out.len(),
+        })
+    }
+}
+
+/// The stable word for an outcome in the JSON report.
+fn outcome_key(outcome: ScriptOutcome) -> &'static str {
+    match outcome {
+        ScriptOutcome::Succeeded => "succeeded",
+        ScriptOutcome::ScriptFailed { .. } => "script_failed",
+        ScriptOutcome::StepFailed => "step_failed",
+        ScriptOutcome::ConnectionFailed => "connection_failed",
+        ScriptOutcome::TimedOut => "timed_out",
+        ScriptOutcome::Cancelled => "cancelled",
+        ScriptOutcome::NotStarted => "not_started",
+    }
+}
+
+/// What `--format` asks for. The text output is the default
+/// and `table` names it; `csv` has no meaning here.
+///
+/// # Errors
+///
+/// Returns [`CliError::Config`] for `--format csv`.
+pub(super) fn run_output(
+    format: Option<crate::cli::OutputFormat>,
+    command: ScriptSource<'_>,
+) -> Result<RunOutput, CliError> {
+    use crate::cli::OutputFormat;
+    match format {
+        None | Some(OutputFormat::Table) => Ok(RunOutput::Text),
+        Some(OutputFormat::Json) => Ok(RunOutput::Json),
+        Some(OutputFormat::Csv) => Err(CliError::Config(format!(
+            "{} has no csv output; use --format json or leave --format out",
+            command.name()
+        ))),
+    }
 }
 
 /// Prints the closing count (not under `--quiet`) and turns it into the
-/// command's result.
-fn run_result(succeeded: usize, total: usize, quiet: bool) -> Result<(), CliError> {
+/// command's result. `what` is "script" or "command".
+fn run_result(tally: &RunTally, quiet: bool, what: &str) -> Result<(), CliError> {
+    let RunTally {
+        succeeded,
+        total,
+        refused,
+        command_ran,
+    } = *tally;
     if !quiet {
         eprintln!("Succeeded on {succeeded} of {total} host(s).");
     }
     if succeeded == total {
-        Ok(())
-    } else {
-        Err(CliError::Connection(format!(
-            "The script did not succeed on {} of {total} host(s)",
-            total - succeeded
-        )))
+        return Ok(());
     }
+    let message = format!(
+        "The {what} did not succeed on {} of {total} host(s)",
+        total - succeeded
+    );
+    // The same exit code as a connection failure, unless
+    // `--detailed-exit-codes` tells the cases apart: every failure a refusal
+    // (4), or the script ran on every failed host (5).
+    Err(if refused > 0 && total - succeeded == refused {
+        CliError::refused_connection(&message)
+    } else if command_ran {
+        CliError::CommandFailed(message)
+    } else {
+        CliError::Connection(message)
+    })
 }
 
 /// The connection with global variables substituted into its host and user
@@ -252,14 +528,23 @@ fn resolve_or_leave_out(connection: &Connection, globals: &[Variable]) -> Option
         .ok()
 }
 
-/// The hosts with global variables filled in, and how many were left out by
+/// The hosts with global variables filled in, and the ones left out by
 /// [`resolve_or_leave_out`].
-fn leave_out_ask_hosts(hosts: &[&Connection], globals: &[Variable]) -> (Vec<Connection>, usize) {
+fn leave_out_ask_hosts(
+    hosts: &[&Connection],
+    globals: &[Variable],
+) -> (Vec<Connection>, Vec<SkippedHost>) {
+    let mut left_out = Vec::new();
     let runnable: Vec<Connection> = hosts
         .iter()
-        .filter_map(|c| resolve_or_leave_out(c, globals))
+        .filter_map(|c| {
+            let resolved = resolve_or_leave_out(c, globals);
+            if resolved.is_none() {
+                left_out.push((c.name.clone(), "left_out"));
+            }
+            resolved
+        })
         .collect();
-    let left_out = hosts.len() - runnable.len();
     (runnable, left_out)
 }
 
@@ -269,10 +554,18 @@ fn substitute_global(manager: &VariableManager, text: &str) -> String {
         .unwrap_or_else(|_| text.to_string())
 }
 
-/// Prints progress until every host has finished; returns how many succeeded.
-/// With `quiet` a host that succeeded is not announced.
-fn print_events(receiver: &Receiver<ScriptEvent>, names: &[String], quiet: bool) -> usize {
+/// Prints progress until every host has finished; returns how many succeeded
+/// and, with `json`, what each host printed and how it ended (the hosts' output
+/// lines are then not printed). With `quiet` a host that succeeded is not
+/// announced.
+fn print_events(
+    receiver: &Receiver<ScriptEvent>,
+    names: &[String],
+    quiet: bool,
+    json: bool,
+) -> (usize, Vec<HostResult>) {
     let total = names.len();
+    let mut results = vec![HostResult::default(); total];
     let mut succeeded = 0;
     let mut finished = 0;
     let mut hinted = false;
@@ -283,9 +576,14 @@ fn print_events(receiver: &Receiver<ScriptEvent>, names: &[String], quiet: bool)
         match event {
             ScriptEvent::Started { .. } => {}
             ScriptEvent::Output { host, stream, line } => match stream {
+                OutputStream::Stdout if json => results[host].stdout.push(line),
                 OutputStream::Stdout => println!("[{}] {line}", names[host]),
                 OutputStream::Stderr => {
-                    eprintln!("[{}] {line}", names[host]);
+                    if json {
+                        results[host].stderr.push(line.clone());
+                    } else {
+                        eprintln!("[{}] {line}", names[host]);
+                    }
                     if !hinted && is_unknown_host_key(&line) {
                         hinted = true;
                         eprintln!("[{}] {UNKNOWN_HOST_KEY_HINT}", names[host]);
@@ -293,9 +591,11 @@ fn print_events(receiver: &Receiver<ScriptEvent>, names: &[String], quiet: bool)
                 }
             },
             ScriptEvent::OutputTruncated { host } => {
+                results[host].truncated = true;
                 eprintln!("[{}] further output dropped", names[host]);
             }
             ScriptEvent::NotStarted { host, reason } => {
+                results[host].error = Some(reason.to_string());
                 eprintln!("[{}] {reason}", names[host]);
                 if reason == LaunchError::PyWinRmNotInstalled {
                     eprintln!("[{}] {}", names[host], pywinrm_hint());
@@ -303,6 +603,7 @@ fn print_events(receiver: &Receiver<ScriptEvent>, names: &[String], quiet: bool)
             }
             ScriptEvent::Finished { host, outcome } => {
                 finished += 1;
+                results[host].outcome = Some(outcome);
                 if outcome == ScriptOutcome::Succeeded {
                     succeeded += 1;
                 }
@@ -312,7 +613,7 @@ fn print_events(receiver: &Receiver<ScriptEvent>, names: &[String], quiet: bool)
             }
         }
     }
-    succeeded
+    (succeeded, results)
 }
 
 /// Printed once per run after OpenSSH refuses a host key it has never seen.
@@ -363,9 +664,10 @@ struct Passwords<'a> {
     /// Built on first use: making it reaches for the backends and warns about
     /// missing ones, which a run on keys alone has no reason to hear about.
     runtime: Option<tokio::runtime::Runtime>,
-    /// One resolver per KeePass database (issue #411): `None` is the global
-    /// one from Settings → Secrets, `Some` a connection's or group's own file.
-    resolvers: HashMap<Option<PathBuf>, CredentialResolver>,
+    /// One resolver per backend profile and KeePass database (issue #411):
+    /// `None` is the default backend, and the global database from Settings →
+    /// Secrets; `Some` a profile, or a connection's or group's own file.
+    resolvers: HashMap<(Option<Uuid>, Option<PathBuf>), CredentialResolver>,
     known: HashMap<Uuid, Option<SecretString>>,
     /// `--same-password`: the first answer is used for every host set to ask.
     same_password: bool,
@@ -461,6 +763,39 @@ impl<'a> Passwords<'a> {
     /// A password that cannot be read is reported and left out, so that host
     /// tries its keys and fails on its own instead of stopping the whole run.
     fn saved(&mut self, connection: &Connection) -> Option<SecretString> {
+        // The refusal's own text travels as CliError::Secret, which log
+        // scanners read as a secret, so the line printed here is fixed.
+        if super::backend_profile::refuse_vault_entry(connection).is_err() {
+            eprintln!(
+                "[{}] continuing without the saved password: it reads a vault entry \
+                 chosen in RustConn, which rustconn-cli does not read",
+                connection.name
+            );
+            return None;
+        }
+        // The connection's backend profile, when it names one: a profile
+        // rustconn-cli cannot open is skipped rather than read from the
+        // default backend, which could send another account's password here.
+        let (profile, local) = rustconn_core::secret::password_route(connection, self.groups);
+        let database = self
+            .settings
+            .secrets
+            .database_for(profile, local.as_deref())
+            .map(Path::to_owned);
+        let secrets = match super::backend_profile::profile_secrets(
+            &self.settings.secrets,
+            profile,
+            &connection.name,
+        ) {
+            Ok(secrets) => secrets.into_owned(),
+            Err(e) => {
+                eprintln!(
+                    "[{}] continuing without the saved password: {e}",
+                    connection.name
+                );
+                return None;
+            }
+        };
         if self.runtime.is_none() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -469,18 +804,21 @@ impl<'a> Passwords<'a> {
                 .ok()?;
             self.runtime = Some(runtime);
         }
-        let database = database_override(connection, self.groups);
-        let settings = self.settings;
         let resolver = self
             .resolvers
-            .entry(database)
-            .or_insert_with_key(|database| {
-                let secrets = secrets_for_database(&settings.secrets, database.as_deref());
+            .entry((profile, database))
+            .or_insert_with_key(|(_, database)| {
+                let secrets = secrets_for_database(&secrets, database.as_deref());
                 let manager = Arc::new(SecretManager::build_from_settings(&secrets));
                 CredentialResolver::new(manager, secrets)
             });
         let runtime = self.runtime.as_ref()?;
-        let lookup = resolver.resolve_with_hierarchy(connection, self.groups);
+        let boundary = rustconn_core::secret::inheritance_boundary(
+            connection,
+            self.groups,
+            &self.settings.secrets,
+        );
+        let lookup = resolver.resolve_in_store(connection, self.groups, boundary);
         match within(runtime, CREDENTIAL_LOOKUP_TIMEOUT, lookup) {
             Some(Ok(credentials)) => credentials
                 .and_then(|c| c.password)
@@ -513,18 +851,17 @@ const CREDENTIAL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// group's, the order the GUI reads and saves in. An inherited password is the
 /// group's own credential, so it lives in the group's database even when the
 /// connection names a file of its own. `None` means the global database.
+#[cfg(test)]
 fn database_override(connection: &Connection, groups: &[ConnectionGroup]) -> Option<PathBuf> {
-    match connection.password_source {
-        PasswordSource::Inherit => {
-            rustconn_core::secret::resolve_group_kdbx_path_override(connection.group_id, groups)
-        }
-        _ => rustconn_core::secret::resolve_kdbx_path_override(connection, groups),
-    }
+    rustconn_core::secret::password_route(connection, groups).1
 }
 
 /// The secret settings with `database` as the KeePass file, as the GUI opens
 /// a per-connection database: same password, key file and backend, other file.
-fn secrets_for_database(secrets: &SecretSettings, database: Option<&Path>) -> SecretSettings {
+pub(crate) fn secrets_for_database(
+    secrets: &SecretSettings,
+    database: Option<&Path>,
+) -> SecretSettings {
     let mut secrets = secrets.clone();
     if let Some(database) = database {
         secrets.kdbx_path = Some(database.to_path_buf());
@@ -695,8 +1032,12 @@ pub(super) fn connect_winrm_through_tunnel(
     };
     let tunnel_error = |e: ssh_tunnel::SshTunnelError| CliError::Connection(e.to_string());
     let mut tunnel = ssh_tunnel::create_tunnel(&params).map_err(tunnel_error)?;
-    ssh_tunnel::wait_for_tunnel_ready(&mut tunnel, 50, Duration::from_millis(200))
-        .map_err(tunnel_error)?;
+    ssh_tunnel::wait_for_tunnel_ready(
+        &mut tunnel,
+        ssh_tunnel::TUNNEL_READY_ATTEMPTS,
+        ssh_tunnel::TUNNEL_READY_INTERVAL,
+    )
+    .map_err(tunnel_error)?;
 
     let mut local = routed;
     local.host = "127.0.0.1".to_string();
@@ -940,6 +1281,111 @@ fn ssh_script_host(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_command_runs_as_a_one_line_bash_script() {
+        let (script, kind, label) = super::ScriptSource::Command("uptime -p")
+            .load()
+            .expect("a command loads");
+        assert_eq!(script, b"uptime -p\n");
+        assert_eq!(kind, rustconn_core::remote_script::ScriptKind::Bash);
+        assert_eq!(label, "uptime -p");
+        assert!(super::ScriptSource::Command("  ").load().is_err());
+    }
+
+    #[test]
+    fn a_failed_run_is_a_command_failure_only_when_the_script_ran() {
+        use crate::error::CliError;
+        let ran = super::run_result(
+            &super::RunTally {
+                succeeded: 0,
+                total: 1,
+                refused: 0,
+                command_ran: true,
+            },
+            true,
+            "script",
+        )
+        .expect_err("failed");
+        assert!(matches!(ran, CliError::CommandFailed(_)));
+        assert_eq!((ran.exit_code(), ran.detailed_exit_code()), (2, 5));
+        let not_reached = super::run_result(
+            &super::RunTally {
+                succeeded: 0,
+                total: 1,
+                refused: 0,
+                command_ran: false,
+            },
+            true,
+            "script",
+        )
+        .expect_err("failed");
+        assert_eq!(
+            (not_reached.exit_code(), not_reached.detailed_exit_code()),
+            (2, 2)
+        );
+    }
+
+    #[test]
+    fn the_json_report_has_each_hosts_exit_code_output_and_timeout() {
+        use rustconn_core::remote_script::ScriptOutcome;
+        let names = vec!["web1".to_string(), "web2".to_string(), "web3".to_string()];
+        let results = vec![
+            super::HostResult {
+                outcome: Some(ScriptOutcome::Succeeded),
+                stdout: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            super::HostResult {
+                outcome: Some(ScriptOutcome::ScriptFailed { code: Some(3) }),
+                stderr: vec!["boom".into()],
+                ..Default::default()
+            },
+            super::HostResult {
+                outcome: Some(ScriptOutcome::TimedOut),
+                ..Default::default()
+            },
+        ];
+        let skipped = [("web4".to_string(), "left_out")];
+        let json = super::RunReport::new(&names, results, &skipped).to_json();
+        assert_eq!(json["succeeded"], 1);
+        assert_eq!(json["total"], 4);
+        assert_eq!(json["left_out"], 1);
+        let hosts = json["hosts"].as_array().expect("hosts");
+        assert_eq!(hosts.len(), 4, "the host left out is listed too");
+        assert_eq!(hosts[3]["name"], "web4");
+        assert_eq!(hosts[3]["outcome"], "left_out");
+        assert!(hosts[3]["exit_code"].is_null());
+        assert_eq!(hosts[0]["exit_code"], 0);
+        assert_eq!(hosts[0]["stdout"], "a\nb");
+        assert_eq!(hosts[0]["timed_out"], false);
+        assert_eq!(hosts[1]["exit_code"], 3);
+        assert_eq!(hosts[1]["stderr"], "boom");
+        assert_eq!(hosts[1]["outcome"], "script_failed");
+        assert!(hosts[2]["exit_code"].is_null());
+        assert_eq!(hosts[2]["timed_out"], true);
+    }
+
+    #[test]
+    fn only_an_explicit_json_format_changes_the_output() {
+        use super::RunOutput;
+        use crate::cli::OutputFormat;
+        assert_eq!(
+            super::run_output(None, super::ScriptSource::Command("x")).ok(),
+            Some(RunOutput::Text)
+        );
+        assert_eq!(
+            super::run_output(Some(OutputFormat::Table), super::ScriptSource::Command("x")).ok(),
+            Some(RunOutput::Text)
+        );
+        assert_eq!(
+            super::run_output(Some(OutputFormat::Json), super::ScriptSource::Command("x")).ok(),
+            Some(RunOutput::Json)
+        );
+        assert!(
+            super::run_output(Some(OutputFormat::Csv), super::ScriptSource::Command("x")).is_err()
+        );
+    }
+
     use std::cell::Cell;
 
     use rustconn_core::connection::jump_chain::JumpChain;
@@ -1184,9 +1630,21 @@ mod tests {
             runnable.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             ["web"]
         );
-        assert_eq!(left_out, 1);
+        assert_eq!(left_out, [("asking".to_string(), "left_out")]);
         // The one host that ran succeeded; the run still fails.
-        assert!(super::run_result(runnable.len(), runnable.len() + left_out, true).is_err());
+        assert!(
+            super::run_result(
+                &super::RunTally {
+                    succeeded: runnable.len(),
+                    total: runnable.len() + left_out.len(),
+                    refused: 0,
+                    command_ran: false
+                },
+                true,
+                "script"
+            )
+            .is_err()
+        );
     }
 
     fn runtime() -> tokio::runtime::Runtime {

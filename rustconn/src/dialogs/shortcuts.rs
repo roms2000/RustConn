@@ -96,9 +96,15 @@ fn fixed_shortcuts(category: KeybindingCategory) -> Vec<HelpEntry> {
             entry("Left", i18n("Collapse group, or go to parent (sidebar)")),
         ],
         KeybindingCategory::Terminal => vec![
+            // The terminal's own keys, not window accelerators: as accelerators
+            // they would also be taken from RDP, VNC and Web sessions, where the
+            // remote side needs them.
+            entry("<Control>Insert", i18n("Copy")),
+            entry("<Shift>Insert", i18n("Paste")),
             entry("<Control>plus", i18n("Zoom In (font size)")),
             entry("<Control>minus", i18n("Zoom Out (font size)")),
             entry("<Control>0", i18n("Reset Zoom")),
+            entry("<Control>asterisk", i18n("Reset Zoom")),
         ],
         KeybindingCategory::Application => {
             vec![entry("F10", i18n("Open Primary Menu"))]
@@ -206,7 +212,9 @@ fn i18n_markers() -> Vec<String> {
         i18n("Settings"),
         // Terminal
         i18n("Copy"),
+        i18n("Copy Address"),
         i18n("Paste"),
+        i18n("Execute Snippet"),
         i18n("Find in Terminal"),
         i18n("Close Tab"),
         i18n("Next Tab"),
@@ -451,6 +459,8 @@ mod legacy {
             let desc_label = Label::builder()
                 .label(description)
                 .halign(gtk4::Align::Start)
+                .xalign(0.0)
+                .wrap(true)
                 .build();
             text_box.append(&desc_label);
             if let Some(note) = note {
@@ -685,7 +695,9 @@ mod tests {
         "<Control>comma",
         // Terminal
         "<Control><Shift>c",
+        "<Control><Alt>c",
         "<Control><Shift>v",
+        "<Control><Shift>z",
         "<Control><Shift>f",
         "<Control>w|<Control><Shift>w",
         "<Control>Tab|<Control>Page_Down",
@@ -695,9 +707,12 @@ mod tests {
         "<Control><Shift>m",
         "<Control><Shift>bracketleft",
         "<Control><Shift>bracketright",
+        "<Control>Insert",
+        "<Shift>Insert",
         "<Control>plus",
         "<Control>minus",
         "<Control>0",
+        "<Control>asterisk",
         // Split View
         "<Control><Shift>h",
         "<Control><Shift>s",

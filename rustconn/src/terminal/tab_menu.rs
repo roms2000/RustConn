@@ -8,6 +8,11 @@ use rustconn_core::activity_monitor::MonitorMode;
 
 use super::*;
 
+thread_local! {
+    /// Whether the "Command finished needs a few lines" toast was shown in this app session.
+    static COMMAND_HINT_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The facts about the right-clicked tab that the context menu adapts to.
 ///
 /// Bundled rather than passed as a row of booleans so the call site names every
@@ -35,8 +40,9 @@ pub struct TabMenuState {
     pub has_session: bool,
     /// The saved connection behind the tab and its "Copy" entries, or `None`
     /// for a tab with no saved connection (Welcome, local shell, quick
-    /// connect). Drives the Edit Connection section (issue #357).
-    pub connection: Option<Uuid>,
+    /// connect). Drives the Edit Connection section and the Copy submenu
+    /// (issue #357).
+    pub connection: Option<(Uuid, Vec<TabCopyEntry>)>,
     /// Activity or silence monitoring mode of the tab's session, if any.
     pub monitor_mode: Option<MonitorMode>,
     /// The tab belongs to a tab group.
@@ -80,9 +86,16 @@ pub(super) type SessionOf = Rc<dyn Fn() -> Option<Uuid>>;
 /// Retitles the tab a detached window shows for a session, given the tab's
 /// session and its new label.
 pub(super) type RetitleHosted = Rc<dyn Fn(Uuid, &str)>;
-/// Reports whether a connection id names a saved connection, so the tab menu
-/// can offer **Edit Connection…** only when there is one to edit (issue #357).
-pub(crate) type TabConnectionMenuProvider = Rc<dyn Fn(Uuid) -> bool>;
+/// One item of the tab menu's **Copy** submenu, holding the translated label
+/// and the `"<connection id>|<field key>"` target of
+/// `win.copy-connection-field`.
+pub(crate) type TabCopyEntry = crate::window::copy_field_actions::CopyMenuEntry;
+
+/// Resolves a connection id to that saved connection's Copy entries, or `None`
+/// when no saved connection has that id. `Some` with an empty list still means
+/// the connection exists (so Edit Connection… and Duplicate Tab are offered);
+/// it just has nothing to copy (issue #357).
+pub(crate) type TabConnectionMenuProvider = Rc<dyn Fn(Uuid) -> Option<Vec<TabCopyEntry>>>;
 
 /// Resolves a connection id to its saved name, so **Rename Tab…** on a
 /// connection tab can offer the connection's own name as the reset-to-default (an empty
@@ -115,6 +128,34 @@ fn rename_tab_label(
     (!label.is_empty()).then(|| label.to_owned())
 }
 
+/// Whether the label **Rename Tab…** applies for `typed` is the user's own,
+/// shown as typed instead of in the tab title format (issue #597).
+///
+/// An empty entry goes back to the format, and so does the connection's saved
+/// name (`saved_name`) typed over a custom label. The entry is prefilled with
+/// the session's name, so applying it unedited changes nothing: the name stays
+/// custom only if it already was, and a default name keeps following the
+/// format rather than freezing as a bare label.
+fn rename_is_custom_label(
+    typed: &str,
+    current: &str,
+    current_is_custom: bool,
+    saved_name: Option<&str>,
+) -> bool {
+    let typed = typed.trim();
+    if typed.is_empty() || saved_name.is_some_and(|saved| typed == saved.trim()) {
+        return false;
+    }
+    current_is_custom || typed != current.trim()
+}
+
+/// The text **Rename Tab…** commits for what its entry holds: the session's
+/// whole name `current` while the entry still holds its `prefill`, which the
+/// entry's `max_length` cuts short for a longer name, so an unedited Apply
+/// neither pins nor shortens the name.
+fn unedited_rename_text<'a>(text: &'a str, prefill: &str, current: &'a str) -> &'a str {
+    if text == prefill { current } else { text }
+}
 /// Reports whether the detach section is offered for a verdict.
 ///
 /// Only an `Allowed` verdict shows "Move to New Window". Every blocking
@@ -206,6 +247,13 @@ impl TerminalNotebook {
         let menu = gio::Menu::new();
         self.tab_view.set_menu_model(Some(&menu));
 
+        // One stable Copy submenu for this tab view. Its contents follow the
+        // right-clicked tab's connection, so it is cleared and refilled in
+        // place on every show; keeping the *object* means the popover re-points
+        // its existing stack page instead of adding a second one, the rule
+        // `monitor_submenu` documents.
+        let copy_submenu = gio::Menu::new();
+
         // Shared cell to store the page that was right-clicked
         let context_page: Rc<RefCell<Option<adw::TabPage>>> = Rc::new(RefCell::new(None));
 
@@ -276,11 +324,10 @@ impl TerminalNotebook {
                         session_id.is_some_and(|sid| disconnected_for_menu.borrow().contains(&sid));
                     let connection = session_id
                         .and_then(|sid| info_ref.get(&sid).map(|i| i.connection_id))
-                        .filter(|cid| {
-                            connection_menu_for_menu
-                                .borrow()
-                                .as_ref()
-                                .is_some_and(|has_connection| has_connection(*cid))
+                        .and_then(|cid| {
+                            let provider = connection_menu_for_menu.borrow();
+                            let entries = provider.as_ref()?(cid)?;
+                            Some((cid, entries))
                         });
                     TabMenuState {
                         session: session_id,
@@ -346,7 +393,7 @@ impl TerminalNotebook {
             let mode_index =
                 crate::monitor_mode::index_of(state.monitor_mode.unwrap_or(MonitorMode::Off));
             set_monitor_for_setup.set_state(&i32::try_from(mode_index).unwrap_or(0).to_variant());
-            Self::populate_tab_context_menu(&menu_for_setup, state);
+            Self::populate_tab_context_menu(&menu_for_setup, &copy_submenu, state);
         });
 
         // "Set Group..." action — shows an entry dialog
@@ -1022,6 +1069,17 @@ impl TerminalNotebook {
             };
             coordinator.set_mode(session_id, mode);
             action.set_state(&index.to_variant());
+            if mode == MonitorMode::Command && !COMMAND_HINT_SHOWN.replace(true) {
+                // Once per app session, so choosing the mode again does not
+                // repeat it. The mode stays quiet until the server's shell reports finished
+                // commands, which takes lines in its startup file; say so where
+                // the mode was picked.
+                crate::toast::show_info_toast_with_button_on_active_window(
+                    &crate::i18n::i18n("Command finished needs a few lines on the server"),
+                    &crate::i18n::i18n("Copy Lines"),
+                    |window| crate::monitor_mode::copy_shell_setup(window),
+                );
+            }
             tracing::debug!(
                 session_id = %session_id,
                 mode = ?mode,
@@ -1072,10 +1130,13 @@ impl TerminalNotebook {
                 return;
             };
 
-            let current = session_info
+            let (current, current_is_custom) = session_info
                 .borrow()
                 .get(&session_id)
-                .map_or_else(String::new, |info| info.name.clone());
+                .map_or_else(
+                    || (String::new(), false),
+                    |info| (info.name.clone(), info.custom_label),
+                );
             // The reset path reads the tab kind once, outside the commit closure:
             // a local shell goes back to its default name, a saved connection to
             // the connection's own name.
@@ -1128,24 +1189,42 @@ impl TerminalNotebook {
             // for a connection — rather than leaving the tab untitled, which the
             // tab bar cannot show apart from a broken tab.
             let commit_entry = entry.clone();
+            // What the entry holds before any edit: `max_length` cuts a longer
+            // name, so an unedited Apply is told by this, not by `current`.
+            let prefill = entry.text().to_string();
             let commit: Rc<dyn Fn()> = Rc::new(move || {
-                let Some(label) = rename_tab_label(
-                    commit_entry.text().as_str(),
-                    is_local_shell,
-                    || {
+                let text = commit_entry.text();
+                let typed = unedited_rename_text(text.as_str(), &prefill, &current);
+                let saved_name = (!is_local_shell)
+                    .then(|| {
                         name_provider
                             .borrow()
                             .as_ref()
                             .and_then(|p| p(connection_id))
-                    },
+                    })
+                    .flatten();
+                // A typed label is the user's own and ignores the tab title
+                // format; the reset-to-default, the connection's own name and
+                // an unedited Apply go back to the format (issue #597).
+                let custom = rename_is_custom_label(
+                    typed,
                     &current,
-                ) else {
+                    current_is_custom,
+                    saved_name.as_deref(),
+                );
+                let Some(label) =
+                    rename_tab_label(typed, is_local_shell, || saved_name.clone(), &current)
+                else {
                     return;
                 };
-                Self::apply_session_label(&chrome_for_apply, session_id, &label);
+                Self::apply_session_label(&chrome_for_apply, session_id, &label, custom);
                 // A session shown in a detached window has its tab there, not in
-                // the notebook's own (parked) page.
-                retitle_for_apply(tab_session, &label);
+                // the notebook's own (parked) page. It shows the name the main
+                // window's tab would.
+                let shown = chrome_for_apply
+                    .session_titles(session_id)
+                    .map_or_else(|| label.clone(), |titles| titles.tab);
+                retitle_for_apply(tab_session, &shown);
                 tracing::debug!(session_id = %session_id, label, "Tab relabelled");
             });
 
@@ -1379,7 +1458,11 @@ impl TerminalNotebook {
     /// as the `TabView` menu model.  This avoids replacing the model object
     /// (which would invalidate the popover's reference and cause a SIGSEGV on
     /// rapid repeated right-clicks).
-    pub(crate) fn populate_tab_context_menu(menu: &gio::Menu, state: TabMenuState) {
+    pub(crate) fn populate_tab_context_menu(
+        menu: &gio::Menu,
+        copy_submenu: &gio::Menu,
+        state: TabMenuState,
+    ) {
         // Reconnect section — only for a disconnected session, whose connection
         // has ended but whose tab is still open (issue #328). The primary action
         // for such a tab, so it comes first.
@@ -1494,21 +1577,16 @@ impl TerminalNotebook {
             menu.append_section(None, &detach_section);
         }
 
-        // Connection section (issue #357) — edit the tab's saved connection,
-        // addressed by connection id so the sidebar selection does not matter.
-        // A properties-like action, so above Close (GNOME HIG).
+        // Connection section (issue #357) — edit the tab's saved connection and
+        // copy its fields, addressed by connection id so the sidebar selection
+        // does not matter. Properties-like actions, so above Close (GNOME HIG).
         //
-        // Copy was removed here on purpose: the identical Copy block already
-        // lives in the sidebar's connection menu as a tidy `Copy ▸` submenu, and
-        // copying a connection's host/port/credentials is an operation on the
-        // *connection object*, which belongs where the connection is listed —
-        // not on the live-session tab, whose menu is about the session
-        // (reconnect, monitor, broadcast, split, detach, close). Keeping a flat
-        // six-row Copy list here duplicated the sidebar, doubled the menu's
-        // height and buried the tab-specific Close actions. Edit Connection…
-        // stays, as the only way to reach the editor from an active tab when the
-        // sidebar selection is something else.
-        if let Some(connection_id) = &state.connection {
+        // Copy is a submenu here, not the flat six-row block removed in 0.23.1:
+        // one **Copy ▸** row keeps the tab menu short while still copying the
+        // tab's own connection. `copy_submenu` is one stable object refilled per
+        // show, so a rebuilt popover re-points its stack page instead of adding
+        // another (the rule `monitor_submenu` documents).
+        if let Some((connection_id, copy_entries)) = &state.connection {
             let edit_section = gio::Menu::new();
             // Duplicate Tab (issue #437) opens another session of the tab's
             // saved connection, the tab-side counterpart of the sidebar's
@@ -1545,6 +1623,12 @@ impl TerminalNotebook {
                     Some(&connection_id.to_string().to_variant()),
                 );
                 edit_section.append_item(&sftp);
+            }
+            // The connection's fields, as one submenu. The entry list follows
+            // this tab's connection, so it changes with the right-clicked tab.
+            if !copy_entries.is_empty() {
+                crate::window::copy_field_actions::fill_copy_submenu(copy_submenu, copy_entries);
+                edit_section.append_submenu(Some(&i18n("Copy")), copy_submenu);
             }
             menu.append_section(None, &edit_section);
         }
@@ -1637,7 +1721,10 @@ impl TerminalNotebook {
 mod tests {
     use rustconn_core::DetachVerdict;
 
-    use super::{close_tab_label, offers_detach, rename_tab_label, session_output_filename};
+    use super::{
+        close_tab_label, offers_detach, rename_is_custom_label, rename_tab_label,
+        session_output_filename, unedited_rename_text,
+    };
 
     /// A typed label is trimmed and used as is, and the saved name is not
     /// even asked for.
@@ -1678,6 +1765,60 @@ mod tests {
         );
     }
 
+    /// Applying the prefilled, unedited name keeps a default name in the tab
+    /// title format and a custom label custom; a changed name is custom; an
+    /// empty entry goes back to the format (issue #597).
+    #[test]
+    fn rename_tab_marks_only_a_changed_label_custom() {
+        assert!(!rename_is_custom_label("PVE", "PVE", false, Some("PVE")));
+        assert!(!rename_is_custom_label("  PVE ", "PVE", false, Some("PVE")));
+        assert!(rename_is_custom_label(
+            "my box",
+            "my box",
+            true,
+            Some("PVE")
+        ));
+        assert!(rename_is_custom_label(
+            "PVE Kunde A",
+            "PVE",
+            false,
+            Some("PVE")
+        ));
+        assert!(rename_is_custom_label(
+            "PVE Kunde A",
+            "my box",
+            true,
+            Some("PVE")
+        ));
+        assert!(!rename_is_custom_label("   ", "PVE", false, Some("PVE")));
+        assert!(!rename_is_custom_label("", "my box", true, Some("PVE")));
+        // A local shell has no saved name: an unedited custom label stays.
+        assert!(rename_is_custom_label("build", "build", true, None));
+    }
+
+    /// The connection's own name typed over a custom label (a Rename Tab
+    /// label or a script caption) goes back to the format, like an empty entry.
+    #[test]
+    fn rename_tab_to_the_connection_name_goes_back_to_the_format() {
+        assert!(!rename_is_custom_label("PVE", "my box", true, Some("PVE")));
+        assert!(!rename_is_custom_label(" PVE ", "build", true, Some("PVE")));
+        // Only the exact saved name: a different one stays custom.
+        assert!(rename_is_custom_label("pve", "my box", true, Some("PVE")));
+    }
+
+    /// An unedited Apply commits the session's whole name, even when the
+    /// entry's 64-character limit cut the prefill short.
+    #[test]
+    fn an_unedited_rename_keeps_a_long_name_whole() {
+        let long = "a".repeat(80);
+        let prefill = "a".repeat(64);
+        let typed = unedited_rename_text(&prefill, &prefill, &long);
+        assert_eq!(typed, long);
+        assert!(!rename_is_custom_label(typed, &long, false, Some(&long)));
+        // An edit is committed as typed.
+        assert_eq!(unedited_rename_text("web", &prefill, &long), "web");
+        assert_eq!(unedited_rename_text("PVE", "PVE", "PVE"), "PVE");
+    }
     #[test]
     fn close_tab_label_has_ellipsis_only_for_split_host() {
         assert!(close_tab_label(true).ends_with('…'));
@@ -1703,7 +1844,8 @@ mod tests {
 
     fn actions_for(state: super::TabMenuState) -> Vec<String> {
         let menu = gtk4::gio::Menu::new();
-        super::TerminalNotebook::populate_tab_context_menu(&menu, state);
+        let copy_submenu = gtk4::gio::Menu::new();
+        super::TerminalNotebook::populate_tab_context_menu(&menu, &copy_submenu, state);
         menu_actions(menu.as_ref())
     }
 
@@ -1770,7 +1912,7 @@ mod tests {
     fn duplicate_tab_is_offered_only_for_a_saved_connection() {
         // Issue #437.
         let offered = actions_for(super::TabMenuState {
-            connection: Some(uuid::Uuid::new_v4()),
+            connection: Some((uuid::Uuid::new_v4(), Vec::new())),
             ..Default::default()
         });
         assert!(offered.iter().any(|a| a == "win.open-new-session-by-id"));
@@ -1790,17 +1932,42 @@ mod tests {
     fn open_sftp_is_offered_only_for_an_ssh_tab_with_a_saved_connection() {
         // Issue #240.
         let offered = actions_for(super::TabMenuState {
-            connection: Some(uuid::Uuid::new_v4()),
+            connection: Some((uuid::Uuid::new_v4(), Vec::new())),
             offers_sftp: true,
             ..Default::default()
         });
         assert!(offered.iter().any(|a| a == "win.open-sftp-by-id"));
 
         let hidden = actions_for(super::TabMenuState {
-            connection: Some(uuid::Uuid::new_v4()),
+            connection: Some((uuid::Uuid::new_v4(), Vec::new())),
             ..Default::default()
         });
         assert!(!hidden.iter().any(|a| a == "win.open-sftp-by-id"));
+    }
+
+    #[test]
+    fn copy_submenu_is_offered_only_for_a_saved_connection_with_fields() {
+        // Issue #357: the entries follow the tab's own connection, and a
+        // connection with nothing to copy keeps Edit/Duplicate but shows no
+        // empty Copy submenu.
+        let id = uuid::Uuid::new_v4();
+        let entry = super::TabCopyEntry {
+            label: "Address".to_owned(),
+            target: format!("{id}|address"),
+            is_property: false,
+        };
+        let offered = actions_for(super::TabMenuState {
+            connection: Some((id, vec![entry])),
+            ..Default::default()
+        });
+        assert!(offered.iter().any(|a| a == "win.copy-connection-field"));
+
+        let nothing = actions_for(super::TabMenuState {
+            connection: Some((id, Vec::new())),
+            ..Default::default()
+        });
+        assert!(!nothing.iter().any(|a| a == "win.copy-connection-field"));
+        assert!(nothing.iter().any(|a| a == "win.edit-connection-by-id"));
     }
 
     #[test]

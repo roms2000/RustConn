@@ -332,6 +332,8 @@ impl MainWindow {
         };
 
         let retention_days = config.retention_days;
+        let max_files = config.max_files;
+        let connection_name_for_pruning = connection_name.to_string();
         let path_template = config.path_template.clone();
         let managed_dir = parts.managed_dir;
 
@@ -351,6 +353,15 @@ impl MainWindow {
 
                 let mut logger = rustconn_core::session::SessionLogger::new(config, &context, None)
                     .map_err(|e| e.to_string())?;
+                // After the new file exists, so it counts toward the cap. Same
+                // confinement as above: only the managed directory.
+                if let Some(max_files) = max_files {
+                    rustconn_core::session::prune_excess_logs(
+                        &managed_dir,
+                        &connection_name_for_pruning,
+                        max_files,
+                    );
+                }
                 let header = format!(
                     "=== Session Log ===\nConnection: {}\nConnection ID: {}\nSession ID: {}\nStarted: {}\n",
                     connection_name_for_header,
@@ -527,7 +538,7 @@ impl MainWindow {
         });
 
         // Shell integration: the remote shell tells us a command returned, and with
-        // what status, via VTE's `vte.shell.postexec` termprop (OSC 133). Wired
+        // what status, via VTE's `vte.shell.postexec` termprop (OSC 666). Wired
         // unconditionally like `contents_changed` above so the per-tab Monitor menu
         // can cycle into Command mode on a live session without reconnecting (the
         // same reason `activity.start` runs even for Off — issue #180); the mode
@@ -626,25 +637,23 @@ impl MainWindow {
         };
 
         // 4.3: Set tab indicator icon
+        notebook.set_tab_notification(session_id, &icon_name, "");
         if let Some(page) = sessions.borrow().get(&session_id) {
-            page.set_indicator_icon(Some(&gio::ThemedIcon::new(icon_name)));
-            page.set_indicator_tooltip("");
-
             // And `needs-attention`, which is what actually survives.
             //
-            // `indicator-icon` above is one slot that several meanings write
-            // to — split-pane colour, offline, pinned, and this — with a
-            // priority guard between only two of them. So a notification's
-            // icon can be overwritten moments later and the user never learns
-            // anything happened. `needs-attention` is a
-            // separate property nothing else touches, and libadwaita surfaces it in
-            // all three places this UI has: a line under the tab in AdwTabBar (or a
-            // highlighted edge when the tab is scrolled out of view), a dot on the
-            // AdwTabOverview thumbnail, and a dot on the AdwTabButton.
+            // `indicator-icon` above is one slot shared with the split-pane
+            // colour, the offline mark and the View Only eye, and the first two
+            // outrank a notification (`refresh_tab_indicator`), so its icon may
+            // not show at all and the user never learns anything happened.
+            // `needs-attention` is a separate property nothing else touches,
+            // and libadwaita surfaces it in all three places this UI has: a
+            // line under the tab in AdwTabBar (or a highlighted edge when the
+            // tab is scrolled out of view), a dot on the AdwTabOverview
+            // thumbnail, and a dot on the AdwTabButton.
             //
-            // Cleared in the notebook's selected-page handler, not here: libadwaita
-            // does not clear it on selection, and the point is that it outlives the
-            // moment.
+            // Cleared by `TerminalNotebook::acknowledge_tab` when the tab is
+            // selected, not here: libadwaita does not clear it on selection,
+            // and the point is that it outlives the moment.
             page.set_needs_attention(true);
         }
 
@@ -706,7 +715,8 @@ impl MainWindow {
         let post_disconnect_variables = state
             .try_borrow()
             .ok()
-            .map(|s| crate::state::resolve_global_variables(s.settings()))
+            .zip(post_disconnect_conn.as_ref())
+            .map(|(s, conn)| super::protocols::connection_globals(&s, conn))
             .unwrap_or_default();
         let post_disconnect_folder_id = post_disconnect_conn.as_ref().and_then(|c| c.group_id);
 
@@ -1039,6 +1049,33 @@ impl MainWindow {
                 );
             }
             let is_ssh_auth_failure = is_ssh_auth_failure || is_winrm_auth_failure;
+
+            // A telnet server that hung up (an idle timeout) is not a network
+            // loss: the host answers the probe, so reconnecting only opens a
+            // session the server closes again, once a minute. Read before
+            // `mark_tab_disconnected` resets the screen.
+            let is_server_closed = notebook_clone
+                .get_session_info(session_id)
+                .is_some_and(|info| {
+                    let screen = Zeroizing::new(
+                        notebook_clone.get_terminal_text(session_id).unwrap_or_default(),
+                    );
+                    rustconn_core::protocol::telnet_exit_is_server_close(&info.protocol, &screen)
+                });
+            if is_server_closed {
+                tracing::info!(
+                    %session_id,
+                    %connection_id,
+                    "Skipping auto-reconnect: the server closed the telnet session"
+                );
+                if let Some(window) = notebook_clone.widget().root().and_downcast::<gtk4::Window>() {
+                    crate::toast::show_toast_on_window(
+                        &window,
+                        &crate::i18n::i18n("The server closed the connection."),
+                        crate::toast::ToastType::Info,
+                    );
+                }
+            }
             // Mark tab as disconnected and show reconnect overlay
             notebook_clone.mark_tab_disconnected(session_id);
             notebook_clone.show_reconnect_overlay(session_id);
@@ -1114,6 +1151,7 @@ impl MainWindow {
                 rapid_crash: is_rapid_crash,
                 reconnect_loop: is_reconnect_loop,
                 expired_credentials: is_expired_credentials,
+                server_closed: is_server_closed,
             }
             .verdict();
 
@@ -1157,6 +1195,20 @@ impl MainWindow {
                 let host = conn.host.clone();
                 let port = conn.port;
                 drop(state_ref);
+
+                // The poll probes host:port over TCP. A connection with no
+                // address of its own (Kubernetes, a Zero Trust command, a
+                // serial port) has nothing to probe: the probe could only fail
+                // every time and the poll would end without a reconnect. The
+                // reconnect overlay stays for a manual reconnect.
+                if host.trim().is_empty() || port == 0 {
+                    tracing::debug!(
+                        %connection_id,
+                        "Skipping auto-reconnect poll: the connection has no host and port to probe"
+                    );
+                    sidebar_clone.decrement_session_count(&connection_id_str, session_id, is_failure);
+                    return;
+                }
 
                 let cancel = std::sync::Arc::new(
                     std::sync::atomic::AtomicBool::new(false),

@@ -92,7 +92,7 @@ fn with_live_openh264(
 pub struct SettingsDialog {
     dialog: adw::PreferencesDialog,
     // Terminal settings
-    font_family_entry: Entry,
+    font_family_button: gtk4::FontDialogButton,
     font_size_spin: adw::SpinRow,
     scrollback_spin: adw::SpinRow,
     color_theme_dropdown: adw::ComboRow,
@@ -108,12 +108,15 @@ pub struct SettingsDialog {
     allow_osc52_clipboard_check: adw::SwitchRow,
     right_click_pastes_check: adw::SwitchRow,
     right_click_menu_when_captured_check: adw::SwitchRow,
+    disable_app_mouse_capture_check: adw::SwitchRow,
+    wheel_pages_on_alt_screen_check: adw::SwitchRow,
     show_scrollbar_check: adw::SwitchRow,
     local_shell_command_entry: Entry,
     close_on_clean_exit_check: adw::SwitchRow,
     option_is_meta_check: adw::SwitchRow,
     keep_history_on_reconnect_check: adw::SwitchRow,
     confirm_multiline_paste_check: adw::SwitchRow,
+    builtin_compose_check: adw::SwitchRow,
     // Logging settings
     logging_enabled_row: adw::SwitchRow,
     log_dir_entry: Entry,
@@ -142,8 +145,6 @@ pub struct SettingsDialog {
     sidebar_drag_resize: adw::SwitchRow,
     // Compact interface toggle
     compact_ui: adw::SwitchRow,
-    // Automatic compact interface on small windows
-    compact_auto: adw::SwitchRow,
     reveal_toolbar_on_hover: adw::SwitchRow,
     session_toolbar_handle_position: adw::ComboRow,
     // Send terminal control shortcuts to the session toggle (focus-based suspend)
@@ -175,6 +176,8 @@ pub struct SettingsDialog {
     hide_split_pane_hover_controls: adw::SwitchRow,
     // Show "Close to the Left"/"Close to the Right" in the tab menu (opt-in)
     show_directional_tab_close: adw::SwitchRow,
+    // Ask before closing a tab whose session is connected (issue #505)
+    confirm_close_connected_tab: adw::SwitchRow,
     // GSK renderer preference; applies from the next start (issue #274)
     renderer_row: adw::ComboRow,
     // Sidebar row vertical spacing slider (issue #379)
@@ -185,10 +188,10 @@ pub struct SettingsDialog {
     ssh_agent_status_label: Label,
     ssh_agent_socket_label: Label,
     ssh_agent_start_button: Button,
-    ssh_agent_keys_list: gtk4::ListBox,
+    ssh_agent_keys_list: KeyRowList,
     ssh_agent_add_key_button: Button,
     ssh_agent_refresh_button: Button,
-    ssh_agent_available_keys_list: gtk4::ListBox,
+    ssh_agent_available_keys_list: KeyRowList,
     ssh_agent_custom_socket_entry: adw::EntryRow,
     ssh_agent_manager: Rc<RefCell<SshAgentManager>>,
     // Monitoring settings
@@ -198,7 +201,7 @@ pub struct SettingsDialog {
     keybindings_accel_labels: keybindings_tab::AccelLabels,
     keybindings_page: adw::PreferencesPage,
     // Global highlight rules
-    highlight_rules_list: gtk4::ListBox,
+    highlight_rules_list: HighlightRulesList,
     highlight_rules: Rc<RefCell<Vec<rustconn_core::models::HighlightRule>>>,
     highlight_builtin_row: adw::SwitchRow,
     // Global network settings (outermost bastion tier)
@@ -254,7 +257,7 @@ impl SettingsDialog {
         // Create all pages
         let (
             terminal_page,
-            font_family_entry,
+            font_family_button,
             font_size_spin,
             scrollback_spin,
             color_theme_dropdown,
@@ -270,12 +273,15 @@ impl SettingsDialog {
             allow_osc52_clipboard_check,
             right_click_pastes_check,
             right_click_menu_when_captured_check,
+            disable_app_mouse_capture_check,
+            wheel_pages_on_alt_screen_check,
             show_scrollbar_check,
             local_shell_command_entry,
             close_on_clean_exit_check,
             option_is_meta_check,
             keep_history_on_reconnect_check,
             confirm_multiline_paste_check,
+            builtin_compose_check,
         ) = create_terminal_page();
         mark("terminal_page");
 
@@ -308,7 +314,6 @@ impl SettingsDialog {
             sidebar_width_row,
             sidebar_drag_resize,
             compact_ui,
-            compact_auto,
             terminal_passthrough_ctrl,
             keyboard_passthrough,
             remote_desktop_auto_capture_shortcuts,
@@ -319,6 +324,7 @@ impl SettingsDialog {
             show_split_pane_labels,
             hide_split_pane_hover_controls,
             show_directional_tab_close,
+            confirm_close_connected_tab,
             reveal_toolbar_on_hover,
             session_toolbar_handle_position,
             open_tunnelled_browser_in_embedded,
@@ -395,6 +401,24 @@ impl SettingsDialog {
         logging_group.add(&logging_expander);
         terminal_page.add(&logging_group);
 
+        // Diagnostics: not a setting, so it stays out of the logging tuples.
+        // The row only activates `app.debug-log`, which shows the command that
+        // starts RustConn with a debug log (it cannot switch logging on live).
+        let diagnostics_group = adw::PreferencesGroup::builder()
+            .title(i18n("Diagnostics"))
+            .build();
+        let debug_log_row = adw::ActionRow::builder()
+            .title(i18n("Debug Logging"))
+            .subtitle(i18n(
+                "Shows a command that enables debug logging after a restart",
+            ))
+            .activatable(true)
+            .action_name("app.debug-log")
+            .build();
+        debug_log_row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+        diagnostics_group.add(&debug_log_row);
+        terminal_page.add(&diagnostics_group);
+
         // Add global highlight rules group to terminal page. One ExpanderRow
         // per rule directly in the group's boxed list — no nested
         // ScrolledWindow (scrolling inside a scrollable preferences page is
@@ -423,14 +447,11 @@ impl SettingsDialog {
             .build();
         hl_group.add(&highlight_builtin_row);
 
-        let highlight_rules_list = gtk4::ListBox::builder()
-            .selection_mode(gtk4::SelectionMode::None)
-            .css_classes(["boxed-list"])
-            .build();
-        highlight_rules_list
-            .set_placeholder(Some(&gtk4::Label::new(Some(&i18n("No highlight rules")))));
-        hl_group.add(&highlight_rules_list);
+        // The rules live in their own group below, so libadwaita spaces the
+        // two boxed lists apart (no manual margin) and rows use group.add/remove.
         terminal_page.add(&hl_group);
+        let highlight_rules_list = HighlightRulesList::new();
+        terminal_page.add(highlight_rules_list.group());
 
         let highlight_rules: Rc<RefCell<Vec<rustconn_core::models::HighlightRule>>> =
             Rc::new(RefCell::new(Vec::new()));
@@ -445,7 +466,7 @@ impl SettingsDialog {
                 rules_clone.borrow_mut().push(new_rule.clone());
 
                 let row = build_highlight_rule_row(&new_rule, &list_clone, &rules_clone);
-                list_clone.append(&row);
+                list_clone.add(&row);
                 row.set_expanded(true);
             });
         }
@@ -722,7 +743,7 @@ impl SettingsDialog {
 
         Self {
             dialog,
-            font_family_entry,
+            font_family_button,
             font_size_spin,
             scrollback_spin,
             color_theme_dropdown,
@@ -738,12 +759,15 @@ impl SettingsDialog {
             allow_osc52_clipboard_check,
             right_click_pastes_check,
             right_click_menu_when_captured_check,
+            disable_app_mouse_capture_check,
+            wheel_pages_on_alt_screen_check,
             show_scrollbar_check,
             local_shell_command_entry,
             close_on_clean_exit_check,
             option_is_meta_check,
             keep_history_on_reconnect_check,
             confirm_multiline_paste_check,
+            builtin_compose_check,
             logging_enabled_row,
             log_dir_entry,
             retention_spin,
@@ -764,7 +788,6 @@ impl SettingsDialog {
             sidebar_width_row,
             sidebar_drag_resize,
             compact_ui,
-            compact_auto,
             terminal_passthrough_ctrl,
             keyboard_passthrough,
             remote_desktop_auto_capture_shortcuts,
@@ -779,6 +802,7 @@ impl SettingsDialog {
             show_split_pane_labels,
             hide_split_pane_hover_controls,
             show_directional_tab_close,
+            confirm_close_connected_tab,
             reveal_toolbar_on_hover,
             session_toolbar_handle_position,
             renderer_row,
@@ -883,6 +907,16 @@ impl SettingsDialog {
                 }
             }
         }
+    }
+
+    /// Fills and shows the Secrets page's list of other backends.
+    ///
+    /// Separate from `create_secrets_page` for the reason
+    /// [`Self::connect_credential_transfer`] is: the list is the application's
+    /// saved profiles, which the page never sees.
+    pub fn connect_backend_profiles(&self, state: &crate::state::SharedAppState) {
+        let group = &self.secrets_widgets.profiles_group;
+        crate::dialogs::backend_profiles::fill_profiles_group(group, state, &self.settings);
     }
 
     /// Wires the Secrets page's credential transfer button.
@@ -1004,6 +1038,23 @@ impl SettingsDialog {
                     }
                 });
                 dialog.present(Some(button));
+            });
+    }
+
+    /// Wires the Sidebar width row's "Fit to Content" button to `measure`,
+    /// which returns the width the visible names need (`None` when there is
+    /// nothing to measure). The result goes into the spin row only; it is saved
+    /// with the dialog like any width typed there.
+    pub fn connect_sidebar_fit(&self, measure: impl Fn() -> Option<i32> + 'static) {
+        let row = self.sidebar_width_row.clone();
+        self.window_title_rows
+            .sidebar_fit_button
+            .connect_clicked(move |_| {
+                if let Some(width) = measure() {
+                    row.set_value(f64::from(rustconn_core::config::clamp_sidebar_width(width)));
+                } else {
+                    tracing::debug!("sidebar fit: nothing to measure");
+                }
             });
     }
 
@@ -1299,7 +1350,7 @@ impl SettingsDialog {
     fn load_settings(&self, settings: &AppSettings) {
         // Load terminal settings
         load_terminal_settings(
-            &self.font_family_entry,
+            &self.font_family_button,
             &self.font_size_spin,
             &self.scrollback_spin,
             &self.color_theme_dropdown,
@@ -1315,12 +1366,15 @@ impl SettingsDialog {
             &self.allow_osc52_clipboard_check,
             &self.right_click_pastes_check,
             &self.right_click_menu_when_captured_check,
+            &self.disable_app_mouse_capture_check,
+            &self.wheel_pages_on_alt_screen_check,
             &self.show_scrollbar_check,
             &self.local_shell_command_entry,
             &self.close_on_clean_exit_check,
             &self.option_is_meta_check,
             &self.keep_history_on_reconnect_check,
             &self.confirm_multiline_paste_check,
+            &self.builtin_compose_check,
             &settings.terminal,
         );
 
@@ -1356,7 +1410,6 @@ impl SettingsDialog {
             &self.sidebar_drag_resize,
             &self.sidebar_width_row,
             &self.compact_ui,
-            &self.compact_auto,
             &self.terminal_passthrough_ctrl,
             &self.keyboard_passthrough,
             &self.remote_desktop_auto_capture_shortcuts,
@@ -1367,6 +1420,7 @@ impl SettingsDialog {
             &self.show_split_pane_labels,
             &self.hide_split_pane_hover_controls,
             &self.show_directional_tab_close,
+            &self.confirm_close_connected_tab,
             &self.reveal_toolbar_on_hover,
             &self.session_toolbar_handle_position,
             &self.open_tunnelled_browser_in_embedded,
@@ -1457,7 +1511,7 @@ impl SettingsDialog {
         let original_settings_clone = Rc::new(RefCell::new(self.settings.borrow().clone()));
 
         // Terminal controls
-        let font_family_entry_clone = self.font_family_entry.clone();
+        let font_family_button_clone = self.font_family_button.clone();
         let font_size_spin_clone = self.font_size_spin.clone();
         let scrollback_spin_clone = self.scrollback_spin.clone();
         let color_theme_dropdown_clone = self.color_theme_dropdown.clone();
@@ -1474,12 +1528,15 @@ impl SettingsDialog {
         let right_click_pastes_check_clone = self.right_click_pastes_check.clone();
         let right_click_menu_when_captured_check_clone =
             self.right_click_menu_when_captured_check.clone();
+        let disable_app_mouse_capture_check_clone = self.disable_app_mouse_capture_check.clone();
+        let wheel_pages_on_alt_screen_check_clone = self.wheel_pages_on_alt_screen_check.clone();
         let show_scrollbar_check_clone = self.show_scrollbar_check.clone();
         let local_shell_command_entry_clone = self.local_shell_command_entry.clone();
         let close_on_clean_exit_check_clone = self.close_on_clean_exit_check.clone();
         let option_is_meta_check_clone = self.option_is_meta_check.clone();
         let keep_history_on_reconnect_check_clone = self.keep_history_on_reconnect_check.clone();
         let confirm_multiline_paste_check_clone = self.confirm_multiline_paste_check.clone();
+        let builtin_compose_check_clone = self.builtin_compose_check.clone();
 
         // Logging controls
         let logging_enabled_row_clone = self.logging_enabled_row.clone();
@@ -1492,6 +1549,7 @@ impl SettingsDialog {
 
         // Secret controls - clone individual widgets from secrets_widgets
         let secret_backend_dropdown_clone = self.secrets_widgets.secret_backend_dropdown.clone();
+        let save_in_clone = self.secrets_widgets.save_in.clone();
         let enable_fallback_clone = self.secrets_widgets.enable_fallback.clone();
         let kdbx_path_entry_clone = self.secrets_widgets.kdbx_path_entry.clone();
         let kdbx_enabled_row_clone = self.secrets_widgets.kdbx_enabled_row.clone();
@@ -1545,6 +1603,7 @@ impl SettingsDialog {
             self.secrets_widgets.portable_passphrase_entry.clone();
         let portable_confirm_entry_clone = self.secrets_widgets.portable_confirm_entry.clone();
         let portable_storage_combo_clone = self.secrets_widgets.portable_storage_combo.clone();
+        let unlock_combo_clone = self.secrets_widgets.unlock_combo.clone();
         // Which backends the keyring could not supply a secret for when the
         // dialog opened — part of the dirty check below.
         let keyring_gaps_clone = self.secrets_widgets.keyring_gaps.clone();
@@ -1562,7 +1621,6 @@ impl SettingsDialog {
         let sidebar_width_row_clone = self.sidebar_width_row.clone();
         let sidebar_drag_resize_clone = self.sidebar_drag_resize.clone();
         let compact_ui_clone = self.compact_ui.clone();
-        let compact_auto_clone = self.compact_auto.clone();
         let terminal_passthrough_ctrl_clone = self.terminal_passthrough_ctrl.clone();
         let keyboard_passthrough_clone = self.keyboard_passthrough.clone();
         let remote_desktop_auto_capture_shortcuts_clone =
@@ -1578,6 +1636,7 @@ impl SettingsDialog {
         let show_split_pane_labels_clone = self.show_split_pane_labels.clone();
         let hide_split_pane_hover_controls_clone = self.hide_split_pane_hover_controls.clone();
         let show_directional_tab_close_clone = self.show_directional_tab_close.clone();
+        let confirm_close_connected_tab_clone = self.confirm_close_connected_tab.clone();
         let reveal_toolbar_on_hover_clone = self.reveal_toolbar_on_hover.clone();
         let session_toolbar_handle_position_clone = self.session_toolbar_handle_position.clone();
         let renderer_row_clone = self.renderer_row.clone();
@@ -1598,7 +1657,7 @@ impl SettingsDialog {
 
         // Cloud Sync controls
         let network_proxy_jump_row_clone = self.network_widgets.proxy_jump_row.clone();
-        let network_jump_host_dropdown_clone = self.network_widgets.jump_host_dropdown.clone();
+        let network_jump_host_row_clone = self.network_widgets.jump_host_row.clone();
         let network_jump_host_data_clone = self.network_widgets.jump_host_data.clone();
         let cloud_sync_dir_row_clone = self.cloud_sync_widgets.sync_dir_row.clone();
         let cloud_sync_device_name_clone = self.cloud_sync_widgets.device_name_row.clone();
@@ -1633,7 +1692,7 @@ impl SettingsDialog {
 
             // Collect terminal settings
             let terminal = collect_terminal_settings(
-                &font_family_entry_clone,
+                &font_family_button_clone,
                 &font_size_spin_clone,
                 &scrollback_spin_clone,
                 &color_theme_dropdown_clone,
@@ -1649,12 +1708,15 @@ impl SettingsDialog {
                 &allow_osc52_clipboard_check_clone,
                 &right_click_pastes_check_clone,
                 &right_click_menu_when_captured_check_clone,
+                &disable_app_mouse_capture_check_clone,
+                &wheel_pages_on_alt_screen_check_clone,
                 &show_scrollbar_check_clone,
                 &local_shell_command_entry_clone,
                 &close_on_clean_exit_check_clone,
                 &option_is_meta_check_clone,
                 &keep_history_on_reconnect_check_clone,
                 &confirm_multiline_paste_check_clone,
+                &builtin_compose_check_clone,
                 log_timestamps_check_clone.is_active(),
                 settings_clone.borrow().terminal.max_scrollback_on_reconnect,
             );
@@ -1671,10 +1733,19 @@ impl SettingsDialog {
 
             // Collect secret settings - build temporary struct for collect function
             let secrets_widgets_for_collect = SecretsPageWidgets {
+                keyring_target: std::rc::Rc::default(), // dummy, not used in collect
                 page: adw::PreferencesPage::new(), // dummy, not used in collect
+                backend_group: adw::PreferencesGroup::new(), // dummy
+                version_row: adw::ActionRow::new(),          // dummy
+                availability_row: adw::ActionRow::new(),     // dummy
+                bitwarden_status_row: adw::ActionRow::new(), // dummy
                 secret_backend_dropdown: secret_backend_dropdown_clone.clone(),
                 enable_fallback: enable_fallback_clone.clone(),
                 transfer_button: Button::new(), // dummy, not used in collect
+                profiles_group: adw::PreferencesGroup::new(), // dummy, not used in collect
+                save_in_row: adw::ActionRow::new(), // dummy, not used in collect
+                save_in: save_in_clone.clone(),
+                loaded_secrets: std::rc::Rc::default(), // dummy, not used in collect
                 portable_change_passphrase_button: Button::new(), // dummy, not used in collect
                 kdbx_path_entry: kdbx_path_entry_clone.clone(),
                 kdbx_password_entry: kdbx_password_entry_clone.clone(),
@@ -1724,8 +1795,9 @@ impl SettingsDialog {
                 passbolt_root_search_row: passbolt_root_search_row_clone.clone(),
                 onepassword_token_entry: onepassword_token_entry_clone.clone(),
                 onepassword_storage_combo: onepassword_storage_combo_clone.clone(),
-                secret_tool_available: Rc::new(RefCell::new(None)), // dummy, не використовується при збиранні
+                keyring_available: Rc::new(RefCell::new(None)), // dummy, не використовується при збиранні
                 keyring_gaps: keyring_gaps_clone.clone(), // not read by collect; kept truthful
+                in_wizard: Rc::default(),
                 pass_group: adw::PreferencesGroup::new(), // dummy, не використовується при збиранні
                 pass_store_dir_entry: pass_store_dir_entry_clone.clone(),
                 pass_store_dir_browse_button: Button::new(), // dummy, не використовується при збиранні
@@ -1743,6 +1815,9 @@ impl SettingsDialog {
                 portable_passphrase_entry: portable_passphrase_entry_clone.clone(),
                 portable_confirm_entry: portable_confirm_entry_clone.clone(),
                 portable_storage_combo: portable_storage_combo_clone.clone(),
+                unlock_group: adw::PreferencesGroup::new(), // dummy, not used in collect
+                unlock_combo: unlock_combo_clone.clone(),
+                sync_unlock: std::rc::Rc::new(|| {}),      // dummy, not used in collect
                 portable_status_label: Label::new(None), // dummy, not used in collect
             };
             let secrets = collect_secret_settings(&secrets_widgets_for_collect, &settings_clone);
@@ -1806,7 +1881,6 @@ impl SettingsDialog {
                 &sidebar_drag_resize_clone,
                 &sidebar_width_row_clone,
                 &compact_ui_clone,
-                &compact_auto_clone,
                 &terminal_passthrough_ctrl_clone,
                 &keyboard_passthrough_clone,
                 &remote_desktop_auto_capture_shortcuts_clone,
@@ -1817,6 +1891,7 @@ impl SettingsDialog {
                 &show_split_pane_labels_clone,
                 &hide_split_pane_hover_controls_clone,
                 &show_directional_tab_close_clone,
+                &confirm_close_connected_tab_clone,
                 &reveal_toolbar_on_hover_clone,
                 &session_toolbar_handle_position_clone,
                 &open_tunnelled_browser_in_embedded_clone,
@@ -1844,6 +1919,7 @@ impl SettingsDialog {
                 // the file already holds rather than rewriting it.
                 ui.color_tabs_by_protocol = cur.ui.color_tabs_by_protocol;
                 ui.show_protocol_filters = cur.ui.show_protocol_filters;
+                ui.compact_auto = cur.ui.compact_auto;
                 // A file-based startup action (an RDP/.vv file passed on the CLI)
                 // has no dropdown slot — it shares index 0 with "Do nothing" — so
                 // a Settings round-trip would otherwise collapse it to None.
@@ -1888,7 +1964,7 @@ impl SettingsDialog {
                 ),
                 network: network_tab::collect_network_settings(
                     &network_proxy_jump_row_clone,
-                    &network_jump_host_dropdown_clone,
+                    &network_jump_host_row_clone,
                     &network_jump_host_data_clone,
                 ),
                 global_variables: settings_clone.borrow().global_variables.clone(),
@@ -1980,16 +2056,14 @@ impl SettingsDialog {
     /// Loads global highlight rules into the settings dialog
     fn load_highlight_rules(&self, rules: &[rustconn_core::models::HighlightRule]) {
         // Clear existing rows
-        while let Some(row) = self.highlight_rules_list.row_at_index(0) {
-            self.highlight_rules_list.remove(&row);
-        }
+        self.highlight_rules_list.clear();
         self.highlight_rules.borrow_mut().clear();
 
         for rule in rules {
             self.highlight_rules.borrow_mut().push(rule.clone());
             let row =
                 build_highlight_rule_row(rule, &self.highlight_rules_list, &self.highlight_rules);
-            self.highlight_rules_list.append(&row);
+            self.highlight_rules_list.add(&row);
         }
     }
 
@@ -2007,12 +2081,63 @@ impl SettingsDialog {
     }
 }
 
+/// The Highlight Rules list: its own `AdwPreferencesGroup` whose rows are
+/// added and removed with `group.add` / `group.remove`. The group offers no
+/// way to enumerate rows, so the rows are kept in a `Vec` for clearing, and a
+/// placeholder row shows the empty state.
+#[derive(Clone)]
+struct HighlightRulesList {
+    group: adw::PreferencesGroup,
+    rows: Rc<RefCell<Vec<adw::ExpanderRow>>>,
+    empty_row: adw::ActionRow,
+}
+
+impl HighlightRulesList {
+    fn new() -> Self {
+        let group = adw::PreferencesGroup::new();
+        let empty_row = adw::ActionRow::builder()
+            .title(i18n("No highlight rules"))
+            .css_classes(["dim-label"])
+            .build();
+        group.add(&empty_row);
+        Self {
+            group,
+            rows: Rc::new(RefCell::new(Vec::new())),
+            empty_row,
+        }
+    }
+
+    fn group(&self) -> &adw::PreferencesGroup {
+        &self.group
+    }
+
+    fn add(&self, row: &adw::ExpanderRow) {
+        self.group.add(row);
+        self.rows.borrow_mut().push(row.clone());
+        self.empty_row.set_visible(false);
+    }
+
+    fn remove(&self, row: &adw::ExpanderRow) {
+        self.group.remove(row);
+        let mut rows = self.rows.borrow_mut();
+        rows.retain(|r| r != row);
+        self.empty_row.set_visible(rows.is_empty());
+    }
+
+    fn clear(&self) {
+        for row in self.rows.borrow_mut().drain(..) {
+            self.group.remove(&row);
+        }
+        self.empty_row.set_visible(true);
+    }
+}
+
 /// Builds a fully wired highlight-rule row: an `ExpanderRow` titled by the
 /// rule name (pattern as subtitle), with an enable switch and delete button
 /// as suffixes and `EntryRow`s for name/pattern inside.
 fn build_highlight_rule_row(
     rule: &rustconn_core::models::HighlightRule,
-    list: &gtk4::ListBox,
+    list: &HighlightRulesList,
     rules: &Rc<RefCell<Vec<rustconn_core::models::HighlightRule>>>,
 ) -> adw::ExpanderRow {
     let rule_id = rule.id;

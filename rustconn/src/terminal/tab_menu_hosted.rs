@@ -14,7 +14,7 @@
 //! menu's own, built by the same methods with a different "which session is
 //! this tab" answer; the rest are `win.*` actions the window registers
 //! (`window/detach_actions.rs`).
-use super::tab_menu::{RetitleHosted, SessionOf};
+use super::tab_menu::{RetitleHosted, SessionOf, TabCopyEntry};
 use super::*;
 use rustconn_core::activity_monitor::MonitorMode;
 /// How a tabbed detached window answers the notebook's questions about its tabs.
@@ -34,9 +34,9 @@ pub(crate) struct HostedTabs {
 pub(super) struct HostedTabMenuState {
     /// The session the tab shows.
     pub session: Option<Uuid>,
-    /// The saved connection behind the tab, when it still exists. Offers
-    /// **Duplicate Tab**.
-    pub connection: Option<Uuid>,
+    /// The saved connection behind the tab and its Copy entries, when it still
+    /// exists. Offers **Duplicate Tab** and **Copy ▸**.
+    pub connection: Option<(Uuid, Vec<TabCopyEntry>)>,
     /// The tab may be relabelled: a local shell or a saved connection.
     pub can_rename: bool,
     /// The tab is a VTE terminal, so its output can be saved, watched, recorded
@@ -70,6 +70,9 @@ impl TerminalNotebook {
     ) {
         let menu = gio::Menu::new();
         tab_view.set_menu_model(Some(&menu));
+        // One stable Copy submenu for this window: refilled per show, so its
+        // popover stack page is reused by object identity.
+        let copy_submenu = gio::Menu::new();
         let context_page: Rc<RefCell<Option<adw::TabPage>>> = Rc::new(RefCell::new(None));
         let HostedTabs {
             session_of_page,
@@ -104,15 +107,15 @@ impl TerminalNotebook {
             let session = page.and_then(|page| session_of_page(page));
             let state = session.map_or_else(HostedTabMenuState::default, |sid| {
                 let info_ref = session_info.borrow();
-                let connection = info_ref
-                    .get(&sid)
-                    .map(|info| info.connection_id)
-                    .filter(|cid| {
-                        connection_menu
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|has_connection| has_connection(*cid))
-                    });
+                let connection =
+                    info_ref
+                        .get(&sid)
+                        .map(|info| info.connection_id)
+                        .and_then(|cid| {
+                            let provider = connection_menu.borrow();
+                            let entries = provider.as_ref()?(cid)?;
+                            Some((cid, entries))
+                        });
                 // Asks about the session the tab is named after, the same one
                 // the action renames (issue #421).
                 let is_local_shell =
@@ -122,10 +125,11 @@ impl TerminalNotebook {
                             .is_some_and(|i| i.protocol == LOCAL_SHELL_PROTOCOL)
                     })
                     .is_some();
+                let has_connection = connection.is_some();
                 HostedTabMenuState {
                     session: Some(sid),
                     connection,
-                    can_rename: is_local_shell || connection.is_some(),
+                    can_rename: is_local_shell || has_connection,
                     is_terminal: terminals.borrow().contains_key(&sid),
                     monitor_mode: activity
                         .borrow()
@@ -143,7 +147,7 @@ impl TerminalNotebook {
             let mode_index =
                 crate::monitor_mode::index_of(state.monitor_mode.unwrap_or(MonitorMode::Off));
             set_monitor.set_state(&i32::try_from(mode_index).unwrap_or(0).to_variant());
-            Self::populate_hosted_tab_menu(&menu, &state);
+            Self::populate_hosted_tab_menu(&menu, &copy_submenu, &state);
         });
         window.insert_action_group("tab", Some(&action_group));
     }
@@ -151,7 +155,11 @@ impl TerminalNotebook {
     ///
     /// Every label is one the main window's tab menu already uses, so the
     /// translations apply as they are.
-    pub(super) fn populate_hosted_tab_menu(menu: &gio::Menu, state: &HostedTabMenuState) {
+    pub(super) fn populate_hosted_tab_menu(
+        menu: &gio::Menu,
+        copy_submenu: &gio::Menu,
+        state: &HostedTabMenuState,
+    ) {
         if state.can_rename {
             let label_section = gio::Menu::new();
             label_section.append(Some(&i18n("Rename Tab…")), Some("tab.rename-tab-label"));
@@ -162,7 +170,7 @@ impl TerminalNotebook {
         if state.is_terminal {
             menu.append_submenu(Some(&i18n("Activity Monitor")), &Self::monitor_submenu());
         }
-        if let Some(session) = state.session.filter(|_| state.connection.is_some()) {
+        if let (Some(session), Some((_, copy_entries))) = (state.session, &state.connection) {
             let duplicate_section = gio::Menu::new();
             let duplicate = gio::MenuItem::new(Some(&i18n("Duplicate Tab")), None);
             duplicate.set_action_and_target_value(
@@ -170,6 +178,10 @@ impl TerminalNotebook {
                 Some(&session.to_string().to_variant()),
             );
             duplicate_section.append_item(&duplicate);
+            if !copy_entries.is_empty() {
+                crate::window::copy_field_actions::fill_copy_submenu(copy_submenu, copy_entries);
+                duplicate_section.append_submenu(Some(&i18n("Copy")), copy_submenu);
+            }
             menu.append_section(None, &duplicate_section);
         }
         // Every item below carries the right-clicked tab's session id: the
@@ -237,13 +249,22 @@ mod tests {
     }
     fn actions_for(state: &HostedTabMenuState) -> Vec<String> {
         let menu = gio::Menu::new();
-        TerminalNotebook::populate_hosted_tab_menu(&menu, state);
+        let copy_submenu = gio::Menu::new();
+        TerminalNotebook::populate_hosted_tab_menu(&menu, &copy_submenu, state);
         menu_actions(menu.as_ref())
     }
+    fn copy_entry(id: Uuid) -> super::TabCopyEntry {
+        super::TabCopyEntry {
+            label: "Address".to_owned(),
+            target: format!("{id}|address"),
+            is_property: false,
+        }
+    }
     fn terminal() -> HostedTabMenuState {
+        let id = Uuid::new_v4();
         HostedTabMenuState {
             session: Some(Uuid::new_v4()),
-            connection: Some(Uuid::new_v4()),
+            connection: Some((id, vec![copy_entry(id)])),
             can_rename: true,
             is_terminal: true,
             ..Default::default()
@@ -260,6 +281,7 @@ mod tests {
             "tab.rename-tab-label",
             "tab.set-monitor",
             "win.duplicate-session",
+            "win.copy-connection-field",
             "tab.save-output",
             "win.pick-terminal-theme-for",
             "win.record-script-for",
@@ -283,16 +305,18 @@ mod tests {
             assert!(!has(&actions, name), "{name} must not be offered");
         }
     }
-    /// An embedded viewer has no text buffer, no output to watch, no keystrokes
-    /// to record: it keeps only rename and duplicate.
+    /// An embedded viewer has no text buffer, no output to watch and no
+    /// keystrokes to record, but copying its connection's fields is not a
+    /// terminal operation: it keeps rename, duplicate and Copy.
     #[test]
-    fn an_embedded_viewer_keeps_only_rename_and_duplicate() {
+    fn an_embedded_viewer_keeps_connection_items_only() {
         let actions = actions_for(&HostedTabMenuState {
             is_terminal: false,
             ..terminal()
         });
         assert!(has(&actions, "tab.rename-tab-label"));
         assert!(has(&actions, "win.duplicate-session"));
+        assert!(has(&actions, "win.copy-connection-field"));
         for name in [
             "tab.save-output",
             "tab.set-monitor",
@@ -334,7 +358,8 @@ mod tests {
         let state = terminal();
         let session = state.session.expect("test state has a session").to_string();
         let menu = gio::Menu::new();
-        TerminalNotebook::populate_hosted_tab_menu(&menu, &state);
+        let copy_submenu = gio::Menu::new();
+        TerminalNotebook::populate_hosted_tab_menu(&menu, &copy_submenu, &state);
         let targets = collect_targets(menu.as_ref());
         for action in [
             "win.duplicate-session",

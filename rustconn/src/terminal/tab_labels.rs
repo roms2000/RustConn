@@ -32,18 +32,9 @@ impl TerminalNotebook {
             let indicator_class = format!("split-indicator-{}", color_index);
             page.child().add_css_class(&indicator_class);
 
-            // Create a colored circle icon for the indicator
-            // This provides a visible colored indicator in the tab header
-            if let Some(icon) = crate::split_view::create_colored_circle_icon(color_index, 16) {
-                page.set_indicator_icon(Some(&icon));
-                page.set_indicator_tooltip("");
-            } else {
-                // Fallback to symbolic icon if colored icon creation fails
-                let icon = gio::ThemedIcon::new("media-record-symbolic");
-                page.set_indicator_icon(Some(&icon));
-                page.set_indicator_tooltip("");
-            }
-            page.set_indicator_activatable(false);
+            // The indicator itself is (re)computed by refresh_tab_indicator,
+            // which owns the slot's priority order.
+            self.refresh_tab_indicator(session_id);
         }
 
         // R6.2: reflect the new split membership in the sidebar marker. The
@@ -58,9 +49,6 @@ impl TerminalNotebook {
         self.split_session_colors.borrow_mut().remove(&session_id);
 
         if let Some(page) = self.sessions.borrow().get(&session_id) {
-            page.set_indicator_icon(gio::Icon::NONE);
-            page.set_indicator_tooltip("");
-
             // Remove all tab color classes and indicator classes from the page's child
             let child = page.child();
             for (_, tab_class) in crate::split_view::SPLIT_PANE_COLORS {
@@ -71,6 +59,9 @@ impl TerminalNotebook {
                 child.remove_css_class(&format!("split-indicator-{}", i));
             }
         }
+        // The indicator itself is recomputed by refresh_tab_indicator — which
+        // also restores a View Only eye the split colour had been covering.
+        self.refresh_tab_indicator(session_id);
 
         // R6.2: a session left the split — clear/refresh its sidebar marker.
         self.notify_split_colors_changed();
@@ -135,39 +126,35 @@ impl TerminalNotebook {
 
     /// Marks or unmarks a tab as View Only (read-only) while it lasts.
     ///
-    /// The tab title carries a `👁 ` prefix — added or stripped by the same
-    /// marker machinery as the broadcast and shared markers, so toggling it
-    /// never disturbs them — and reads in the tab strip without a session
-    /// toolbar. It is not written to the connection, so it is dropped on the
-    /// next start, the way the toolbar toggle itself is.
+    /// The tab's indicator icon carries the eye ([`Self::refresh_tab_indicator`])
+    /// and the title is left alone, so the state reads in the tab strip without
+    /// a session toolbar. It is not written to the connection, so it is dropped
+    /// on the next start, the way the toolbar toggle itself is.
     pub fn set_view_only_marker(&self, session_id: Uuid, on: bool) {
-        // The state, not the title, is the source of truth for View Only: the
-        // title is rebuilt from `info.name` on a restore or a rename, and the
-        // eye has to come back even then. `view_only_sessions` survives both,
-        // the way `shared_sessions` does for the shared marker.
+        // The state, not the tab, is the source of truth for View Only: the
+        // tab is rebuilt on a restore and moves between windows, and the eye
+        // has to come back even then. `view_only_sessions` survives both, the
+        // way `shared_sessions` does for the shared marker.
         if on {
             self.view_only_sessions.borrow_mut().insert(session_id);
         } else {
             self.view_only_sessions.borrow_mut().remove(&session_id);
         }
-        // A split tab names its focused pane, and its eye describes that same
-        // session: the split title path recomputes both from the state set, and
-        // the pane headers with them. Only a tab that shows no split is written
-        // directly here.
+        // A session shown in a split tab gets its eye on the pane headers,
+        // which the split title path re-derives from the state set (the split
+        // tab's own indicator carries the split colour). Only a tab that shows
+        // no split is refreshed directly here.
         if Self::refresh_split_tabs_for(&self.tab_chrome(), session_id, None) {
             return;
         }
-        let page = self.sessions.borrow().get(&session_id).cloned();
-        if let Some(page) = page {
-            let title = page.title().to_string();
-            page.set_title(&with_title_marker(
-                &title,
-                VIEW_ONLY_TITLE_MARKER,
-                on,
-                &all_title_markers(),
-            ));
+        if self.sessions.borrow().contains_key(&session_id) {
+            // The visible eye is the tab's indicator icon (generated pixels,
+            // legible on every font setup and theme), never a title emoji,
+            // which monochrome emoji fonts render invisibly small.
+            self.refresh_tab_indicator(session_id);
             return;
         }
+        tracing::debug!(session = %session_id, on, "view-only marker: no page in this notebook");
         // The session's tab lives in a session group window — its page carries
         // the same eye there, from this same state set. The toolbar toggle that
         // lands here was wired to this notebook at session start, whatever
@@ -180,10 +167,77 @@ impl TerminalNotebook {
         }
     }
 
-    /// Whether a session is currently View Only, from the notebook's state set
-    /// rather than the tab title, so a rebuilt title can re-derive the eye.
-    /// Readable across crates' modules: a session group window re-applies the
-    /// eye from here when one of its tabs is relabelled.
+    /// Records a transient command-result marker for a session's tab.
+    ///
+    /// One of the states the indicator slot shows:
+    /// [`Self::refresh_tab_indicator`] ranks it below the split colour and the
+    /// offline mark and above the View Only eye. The marker belongs to the tab
+    /// page, so a session without one (parked in a split, or in its own
+    /// window) records nothing; the caller's toast still goes out.
+    pub fn set_tab_notification(&self, session_id: Uuid, icon_name: &str, tooltip: &str) {
+        if !self.sessions.borrow().contains_key(&session_id) {
+            return;
+        }
+        self.notification_indicators
+            .borrow_mut()
+            .insert(session_id, (icon_name.to_string(), tooltip.to_string()));
+        self.refresh_tab_indicator(session_id);
+    }
+
+    /// Removes a session's transient command-result marker and recomputes the
+    /// indicator from the states left.
+    pub fn clear_tab_notification(&self, session_id: Uuid) {
+        self.notification_indicators
+            .borrow_mut()
+            .remove(&session_id);
+        self.refresh_tab_indicator(session_id);
+    }
+
+    /// Acknowledges a session's tab when the user switches to it.
+    ///
+    /// Looking at the tab is the acknowledgement: `needs-attention` and the
+    /// command notification go, and the indicator is recomputed from what is
+    /// left, so a split colour, an offline mark or the View Only eye stays.
+    /// The window's tab-selection handler runs this.
+    pub(crate) fn acknowledge_tab(&self, session_id: Uuid) {
+        let page = self.sessions.borrow().get(&session_id).cloned();
+        let Some(page) = page else {
+            return;
+        };
+        // libadwaita does not clear `needs-attention` on selection, and
+        // nothing else competes for it, so it is cleared unconditionally.
+        page.set_needs_attention(false);
+        self.clear_tab_notification(session_id);
+    }
+
+    /// Recomputes a tab's indicator icon from the session's state.
+    ///
+    /// Gathers the session's states and hands them to [`apply_tab_indicator`],
+    /// whose [`indicator_for`] is the single place that decides what the slot
+    /// shows. Everything that changes one of these states calls this instead
+    /// of writing the slot directly, so no writer can clobber another.
+    pub(crate) fn refresh_tab_indicator(&self, session_id: Uuid) {
+        let Some(page) = self.sessions.borrow().get(&session_id).cloned() else {
+            return;
+        };
+        let notification = self
+            .notification_indicators
+            .borrow()
+            .get(&session_id)
+            .cloned();
+        let state = TabIndicatorState {
+            split_color: self.split_session_colors.borrow().get(&session_id).copied(),
+            disconnected: self.disconnected_sessions.borrow().contains(&session_id),
+            notification: notification
+                .as_ref()
+                .map(|(icon_name, tooltip)| (icon_name.as_str(), tooltip.as_str())),
+            view_only: self.view_only_sessions.borrow().contains(&session_id),
+        };
+        apply_tab_indicator(&page, state);
+    }
+    /// Whether a session is currently View Only, from the notebook's state set.
+    /// Readable across the crate's modules: a session group window re-applies
+    /// the eye from here when a tab moves in or is relabelled.
     #[must_use]
     pub(crate) fn is_view_only_session(&self, session_id: Uuid) -> bool {
         self.view_only_sessions.borrow().contains(&session_id)
@@ -288,7 +342,7 @@ impl TerminalNotebook {
     /// original title.
     pub fn set_session_caption(&self, session_id: Uuid, caption: &str) {
         let chrome = self.tab_chrome();
-        Self::apply_session_label(&chrome, session_id, caption);
+        Self::apply_session_label(&chrome, session_id, caption, true);
     }
 
     /// Renames every open session of a connection, returning the ids it touched.
@@ -297,18 +351,16 @@ impl TerminalNotebook {
     /// Updates the session metadata and the tab chrome (title, tooltip, group
     /// prefix); the caller updates whatever else names the session — the title
     /// of a detached window, for one (issue #236).
+    ///
+    /// A session with a custom label (Rename Tab…, a script caption) keeps it:
+    /// the label is the user's, and clearing it in Rename Tab… goes back to
+    /// the new name.
     pub fn rename_connection_sessions(&self, connection_id: Uuid, new_name: &str) -> Vec<Uuid> {
-        let affected: Vec<Uuid> = self
-            .session_info
-            .borrow()
-            .iter()
-            .filter(|(_, info)| info.connection_id == connection_id)
-            .map(|(id, _)| *id)
-            .collect();
+        let affected = sessions_named_after(&self.session_info.borrow(), connection_id);
 
         let chrome = self.tab_chrome();
         for session_id in &affected {
-            Self::apply_session_label(&chrome, *session_id, new_name);
+            Self::apply_session_label(&chrome, *session_id, new_name, false);
         }
         if !affected.is_empty() {
             tracing::debug!(
@@ -369,19 +421,24 @@ impl TerminalNotebook {
     /// a relabelled session — the owner, or a guest in one of its panes, which
     /// Rename Tab targets when the guest's pane has focus — is re-derived there
     /// once the label is stored.
+    ///
+    /// `custom` says the label is the user's own (Rename Tab…, a script
+    /// caption), shown as typed; otherwise the tab title format qualifies it
+    /// (issue #597).
     pub(super) fn apply_session_label(
         chrome: &split_title::TabChrome,
         session_id: Uuid,
         label: &str,
+        custom: bool,
     ) {
-        let (group, host) = {
+        {
             let mut info_ref = chrome.session_info.borrow_mut();
             let Some(info) = info_ref.get_mut(&session_id) else {
                 return;
             };
             info.name = label.to_owned();
-            (info.tab_group.clone(), info.host.clone())
-        };
+            info.custom_label = custom;
+        }
         Self::label_session_view(
             &chrome.terminals,
             &chrome.session_widgets,
@@ -389,33 +446,7 @@ impl TerminalNotebook {
             label,
         );
 
-        // The page is bound to its own `let` first: an `if let` scrutinee
-        // temporary would keep the `sessions` borrow alive across the two GTK
-        // setters below.
-        let page = chrome.sessions.borrow().get(&session_id).cloned();
-        let retitled = page.is_some();
-        if let Some(page) = page {
-            // Replace only the name part of the title: the eye and the other
-            // leading markers the session carries stay through the rename,
-            // instead of being rebuilt out of the name and group alone.
-            let current_title = page.title().to_string();
-            let (_, marker_run) = leading_marker_run(&current_title, &all_title_markers());
-            page.set_title(&format!(
-                "{marker_run}{}",
-                tab_title(label, group.as_deref())
-            ));
-            // A split tab's header, panes and directory lines are put back by
-            // the refresh below.
-            let old_tooltip = page.tooltip().unwrap_or_default();
-            page.set_tooltip(&Self::relabelled_tooltip(
-                old_tooltip.as_str(),
-                label,
-                host.as_deref(),
-                group.as_deref(),
-            ));
-        }
-
-        Self::refresh_split_tabs_for(chrome, session_id, retitled.then_some(label));
+        Self::retitle_session(chrome, session_id);
 
         // The split pane header showing the session follows the rename too.
         // The hook is cloned out first, so it runs with no notebook borrow.
@@ -423,6 +454,108 @@ impl TerminalNotebook {
         if let Some(hook) = hook {
             hook(session_id, label);
         }
+    }
+
+    /// Writes a session's tab title and tooltip header from its metadata and
+    /// the configured tab title format (issue #597).
+    ///
+    /// The one function every retitle goes through: a new tab, a rename, a
+    /// group change, a tab rebuilt after a split or a detach, a change of the
+    /// setting and a folder renamed or moved. Only the name part of the title
+    /// is replaced: the leading markers (broadcast, shared, recording) stay in
+    /// front and the `[group] ` prefix follows them. A tab hosting a split
+    /// keeps naming its focused pane (issue #421), re-derived from the same
+    /// names, and the tooltip keeps its group, broadcast, panes and directory
+    /// lines. A session with no tab of its own — parked in a split pane, or in
+    /// another window — only has the split tabs showing it re-derived.
+    pub(super) fn retitle_session(chrome: &split_title::TabChrome, session_id: Uuid) {
+        let Some(titles) = chrome.session_titles(session_id) else {
+            return;
+        };
+        // Cloned out so no map borrow is held across the GTK setters, which
+        // emit `notify` — the window title follows the tab title from there.
+        let page = chrome.sessions.borrow().get(&session_id).cloned();
+        let split_name = chrome
+            .split_tab_titles
+            .borrow()
+            .get(&session_id)
+            .map(split_title::SplitTabTitle::shown_name);
+        let mut owner_header = None;
+        if let Some(page) = page {
+            let current = page.title().to_string();
+            let (_, marker_run) = leading_marker_run(&current, &all_title_markers());
+            // A split tab's title ends with the name it currently shows; the
+            // refresh below swaps that for the focused pane's new name.
+            let name = split_name.as_deref().unwrap_or(&titles.tab);
+            let title = format!("{marker_run}{}", tab_title(name, titles.group.as_deref()));
+            if title != current {
+                page.set_title(&title);
+            }
+            if split_name.is_some() {
+                // The split tab's tooltip speaks of its focused pane; the
+                // owner's own header waits to be put back when the split ends.
+                owner_header = Some(titles.header);
+            } else {
+                let tooltip = page.tooltip().unwrap_or_default();
+                let rebuilt = split_title::with_tooltip_header(tooltip.as_str(), &titles.header);
+                if rebuilt != tooltip.as_str() {
+                    page.set_tooltip(&rebuilt);
+                }
+            }
+        }
+        Self::refresh_split_tabs_for(chrome, session_id, owner_header.as_deref());
+    }
+
+    /// Re-applies the tab title format to every session, after the setting
+    /// changed or a folder was renamed or moved (issue #597).
+    ///
+    /// Tabs in this notebook are retitled here; a session in a detached or
+    /// group window is retitled by the window layer from
+    /// [`Self::session_tab_name`].
+    pub fn retitle_all_sessions(&self) {
+        let sessions: Vec<Uuid> = self.session_info.borrow().keys().copied().collect();
+        let chrome = self.tab_chrome();
+        for session_id in sessions {
+            Self::retitle_session(&chrome, session_id);
+        }
+    }
+
+    /// The name the tab title format gives this very session, without a
+    /// `[group] ` prefix or markers: what a detached window's title, a group
+    /// window's tab and a moved tab show for it (issue #597).
+    #[must_use]
+    pub fn shown_session_name(&self, session_id: Uuid) -> Option<String> {
+        self.tab_chrome()
+            .session_titles(session_id)
+            .map(|titles| titles.tab)
+    }
+
+    /// The name of the session a tab is named after — for a split tab its
+    /// focused pane's (issue #421) — composed like [`Self::shown_session_name`].
+    #[must_use]
+    pub fn session_tab_name(&self, session_id: Uuid) -> Option<String> {
+        let named = split_title::named_session(&self.split_tab_titles, session_id);
+        self.shown_session_name(named)
+    }
+
+    /// [`Self::session_tab_name`], but only when the session the tab is named
+    /// after is one of `renamed`, the sessions a connection rename relabelled
+    /// ([`Self::rename_connection_sessions`]). A window or group-window tab
+    /// whose session kept a custom label gets `None` and keeps its title, and
+    /// each one is named after its own session, host included.
+    #[must_use]
+    pub fn renamed_session_tab_name(&self, session_id: Uuid, renamed: &[Uuid]) -> Option<String> {
+        let named = split_title::named_session(&self.split_tab_titles, session_id);
+        renamed_title_session(named, renamed).and_then(|named| self.shown_session_name(named))
+    }
+
+    /// Sets the provider of what the tab title format needs about a saved
+    /// connection: the format, its folders and its host (issue #597).
+    pub(crate) fn set_tab_title_context_provider<F>(&self, provider: F)
+    where
+        F: Fn(Uuid) -> Option<rustconn_core::tab_title::TabTitleContext> + 'static,
+    {
+        *self.tab_title_context.borrow_mut() = Some(Rc::new(provider));
     }
 
     /// Gives a session's view the name a screen reader announces for it.
@@ -454,20 +587,6 @@ impl TerminalNotebook {
         if let Some(viewer) = viewer {
             crate::embedded::label_remote_view(&viewer, label);
         }
-    }
-
-    /// The tooltip of a relabelled tab, built from scratch by `tab_tooltip`.
-    ///
-    /// `tab_tooltip` knows nothing of the CWD line, so the one in `old` is
-    /// carried over and re-appended, keeping it alive across a rename.
-    pub(super) fn relabelled_tooltip(
-        old: &str,
-        label: &str,
-        host: Option<&str>,
-        group: Option<&str>,
-    ) -> String {
-        let cwd_line = Self::split_cwd_line(old).1;
-        Self::with_lifted_lines(Self::tab_tooltip(label, host, group), None, cwd_line)
     }
 
     /// Returns the group name for a session, if any.
@@ -511,19 +630,247 @@ impl TerminalNotebook {
 
     /// Applies a group label prefix to a tab title.
     pub(super) fn apply_group_color(&self, session_id: Uuid, _color_index: usize) {
-        if let Some(page) = self.sessions.borrow().get(&session_id)
-            && let Some(info) = self.session_info.borrow().get(&session_id)
-            && let Some(ref group_name) = info.tab_group
-        {
-            // Compose from `info.name`, the structural base label, not from the
-            // rendered title: stripping a prefix off the title would eat the
+        let grouped = self
+            .session_info
+            .borrow()
+            .get(&session_id)
+            .is_some_and(|info| info.tab_group.is_some());
+        if grouped && self.sessions.borrow().contains_key(&session_id) {
+            // Composed from `info.name`, the structural base label, not from
+            // the rendered title: stripping a prefix off the title would eat the
             // first segment of a user label that happens to look like `[x] y`.
             // A split tab names its focused pane instead (issue #421).
-            let name = self
-                .split_tab_shown_name(session_id)
-                .unwrap_or_else(|| info.name.clone());
-            page.set_title(&tab_title(&name, Some(group_name)));
+            Self::retitle_session(&self.tab_chrome(), session_id);
         }
+    }
+}
+
+/// The states that compete for a tab's one `indicator-icon` slot.
+///
+/// A session group window has no split colour or command notification, so it
+/// passes `None` for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TabIndicatorState<'a> {
+    /// The split pane colour index, when the session is in a split.
+    pub(crate) split_color: Option<usize>,
+    /// The session's connection is gone.
+    pub(crate) disconnected: bool,
+    /// A transient command-result marker: icon name and tooltip.
+    pub(crate) notification: Option<(&'a str, &'a str)>,
+    /// The session is View Only.
+    pub(crate) view_only: bool,
+}
+
+/// What a tab's indicator slot shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabIndicator<'a> {
+    /// The split colour circle, by colour index.
+    SplitColor(usize),
+    /// The offline mark.
+    Disconnected,
+    /// A command notification: icon name and tooltip.
+    Notification(&'a str, &'a str),
+    /// The View Only eye.
+    ViewOnly,
+    /// Nothing.
+    None,
+}
+
+/// The single place that decides what a tab's indicator shows: the split
+/// colour first (it identifies the pane), then the offline mark, then a
+/// command notification, then the View Only eye.
+#[must_use]
+pub(crate) fn indicator_for(state: TabIndicatorState<'_>) -> TabIndicator<'_> {
+    if let Some(color_index) = state.split_color {
+        TabIndicator::SplitColor(color_index)
+    } else if state.disconnected {
+        TabIndicator::Disconnected
+    } else if let Some((icon_name, tooltip)) = state.notification {
+        TabIndicator::Notification(icon_name, tooltip)
+    } else if state.view_only {
+        TabIndicator::ViewOnly
+    } else {
+        TabIndicator::None
+    }
+}
+
+/// Writes [`indicator_for`]'s choice into `page`'s indicator slot.
+///
+/// Used by the main window's notebook and by a session group window, so the
+/// two show the same icon and tooltip for the same state.
+pub(crate) fn apply_tab_indicator(page: &adw::TabPage, state: TabIndicatorState<'_>) {
+    page.set_indicator_activatable(false);
+    match indicator_for(state) {
+        TabIndicator::SplitColor(color_index) => {
+            if let Some(icon) = crate::split_view::create_colored_circle_icon(color_index, 16) {
+                page.set_indicator_icon(Some(&icon));
+                page.set_indicator_tooltip("");
+            } else {
+                // No circle could be drawn: show what ranks next instead.
+                apply_tab_indicator(
+                    page,
+                    TabIndicatorState {
+                        split_color: None,
+                        ..state
+                    },
+                );
+            }
+        }
+        TabIndicator::Disconnected => {
+            // A fixed-colour red mark with a cross (issue #512), generated like
+            // the View Only eye. The themed offline icon stays as the fallback
+            // when no pixels can be encoded, and it follows high-contrast and
+            // forced-colour themes that the generated mark does not.
+            if let Some(icon) = crate::split_view::create_disconnected_icon(16) {
+                page.set_indicator_icon(Some(&icon));
+            } else {
+                page.set_indicator_icon(Some(&gio::ThemedIcon::new("network-offline-symbolic")));
+            }
+            page.set_indicator_tooltip(&i18n("Session disconnected"));
+        }
+        TabIndicator::Notification(icon_name, tooltip) => {
+            page.set_indicator_icon(Some(&gio::ThemedIcon::new(icon_name)));
+            page.set_indicator_tooltip(tooltip);
+        }
+        TabIndicator::ViewOnly => {
+            // Generated pixels rather than a theme icon: symbolic icons
+            // recolour per tab state, and on the selected tab's lighter pill
+            // the dim eye lost its contrast entirely. One fixed colour with at
+            // least 3:1 contrast on both tab backgrounds reads the same on
+            // every tab, in every theme.
+            if let Some(icon) = crate::split_view::create_view_only_icon(16) {
+                page.set_indicator_icon(Some(&icon));
+            } else {
+                page.set_indicator_icon(Some(&gio::ThemedIcon::new("view-reveal-symbolic")));
+            }
+            page.set_indicator_tooltip(&i18n("View Only"));
+        }
+        TabIndicator::None => {
+            page.set_indicator_icon(gio::Icon::NONE);
+            page.set_indicator_tooltip("");
+        }
+    }
+}
+
+/// The sessions of `connection_id` a connection rename relabels: every one
+/// still named after the connection, not those with a custom label.
+fn sessions_named_after(
+    sessions: &HashMap<Uuid, TerminalSession>,
+    connection_id: Uuid,
+) -> Vec<Uuid> {
+    sessions
+        .iter()
+        .filter(|(_, info)| info.connection_id == connection_id && !info.custom_label)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// The session whose name a window title takes after a connection rename:
+/// `named`, the session the window or tab is named after, when the rename
+/// relabelled it; otherwise `None`, and the title stays.
+fn renamed_title_session(named: Uuid, renamed: &[Uuid]) -> Option<Uuid> {
+    renamed.contains(&named).then_some(named)
+}
+
+#[cfg(test)]
+mod connection_rename_tests {
+    use std::collections::HashMap;
+
+    use uuid::Uuid;
+
+    use super::{TerminalSession, renamed_title_session, sessions_named_after};
+
+    fn session(connection_id: Uuid, name: &str, custom_label: bool) -> TerminalSession {
+        TerminalSession {
+            id: Uuid::new_v4(),
+            connection_id,
+            name: name.to_owned(),
+            custom_label,
+            protocol: "ssh".to_owned(),
+            is_embedded: true,
+            host: None,
+            log_file: None,
+            history_entry_id: None,
+            tab_group: None,
+            tab_color_index: None,
+            connected_at: chrono::Utc::now(),
+            reconnected_at: None,
+            title_host: None,
+        }
+    }
+
+    /// A Rename Tab label or a script caption survives a connection rename;
+    /// a tab named after the connection follows it.
+    #[test]
+    fn a_connection_rename_keeps_a_custom_label() {
+        let connection = Uuid::new_v4();
+        let plain = session(connection, "PVE", false);
+        let renamed = session(connection, "my box", true);
+        let other = session(Uuid::new_v4(), "DC01", false);
+        let sessions: HashMap<Uuid, TerminalSession> = [&plain, &renamed, &other]
+            .into_iter()
+            .map(|s| (s.id, s.clone()))
+            .collect();
+        assert_eq!(sessions_named_after(&sessions, connection), vec![plain.id]);
+    }
+
+    /// The window retitle after a connection rename takes only the sessions
+    /// the rename relabelled: a detached window or group-window tab of a
+    /// custom-labelled session keeps its title, and one named after a
+    /// relabelled pane is retitled from that pane.
+    #[test]
+    fn a_connection_rename_retitles_only_relabelled_windows() {
+        let connection = Uuid::new_v4();
+        let plain = session(connection, "PVE", false);
+        let custom = session(connection, "my box", true);
+        let sessions: HashMap<Uuid, TerminalSession> = [&plain, &custom]
+            .into_iter()
+            .map(|s| (s.id, s.clone()))
+            .collect();
+        let renamed = sessions_named_after(&sessions, connection);
+        assert_eq!(renamed_title_session(plain.id, &renamed), Some(plain.id));
+        assert_eq!(renamed_title_session(custom.id, &renamed), None);
+        assert_eq!(renamed_title_session(Uuid::new_v4(), &renamed), None);
+    }
+}
+
+#[cfg(test)]
+mod indicator_priority_tests {
+    use super::{TabIndicator, TabIndicatorState, indicator_for};
+
+    const ALL: TabIndicatorState<'static> = TabIndicatorState {
+        split_color: Some(2),
+        disconnected: true,
+        notification: Some(("dialog-information-symbolic", "done")),
+        view_only: true,
+    };
+
+    #[test]
+    fn each_state_outranks_the_ones_after_it() {
+        assert_eq!(indicator_for(ALL), TabIndicator::SplitColor(2));
+        let no_split = TabIndicatorState {
+            split_color: None,
+            ..ALL
+        };
+        assert_eq!(indicator_for(no_split), TabIndicator::Disconnected);
+        let online = TabIndicatorState {
+            disconnected: false,
+            ..no_split
+        };
+        assert_eq!(
+            indicator_for(online),
+            TabIndicator::Notification("dialog-information-symbolic", "done")
+        );
+        let quiet = TabIndicatorState {
+            notification: None,
+            ..online
+        };
+        assert_eq!(indicator_for(quiet), TabIndicator::ViewOnly);
+        let plain = TabIndicatorState {
+            view_only: false,
+            ..quiet
+        };
+        assert_eq!(indicator_for(plain), TabIndicator::None);
     }
 }
 
@@ -744,9 +1091,219 @@ mod tab_tooltip_tests {
 
     #[test]
     fn rename_keeps_the_cwd_line() {
-        // `apply_session_label` rebuilds via `tab_tooltip` then re-appends CWD.
+        // `retitle_session` replaces the header and keeps the CWD line.
         let old = format!("prod-db\n10.0.0.5{CWD}/var/log");
-        let rebuilt = TerminalNotebook::relabelled_tooltip(&old, "renamed", Some("10.0.0.5"), None);
+        let rebuilt = crate::terminal::split_title::with_tooltip_header(&old, "renamed\n10.0.0.5");
         assert_eq!(rebuilt, format!("renamed\n10.0.0.5{CWD}/var/log"));
+    }
+
+    /// A retitle swaps only the header: the group and broadcast lines, the
+    /// panes line and the directory line stay, in their order (issue #597).
+    #[test]
+    fn a_retitle_keeps_every_line_after_the_header() {
+        let panes =
+            crate::terminal::split_title::panes_tooltip_line(&["a".to_owned(), "b".to_owned()])
+                .unwrap_or_default();
+        let old = format!("PVE\n[ci]\n[Broadcast]{panes}{CWD}/root");
+        let rebuilt =
+            crate::terminal::split_title::with_tooltip_header(&old, "Customer1 / Linux / PVE");
+        assert_eq!(
+            rebuilt,
+            format!("Customer1 / Linux / PVE\n[ci]\n[Broadcast]{panes}{CWD}/root")
+        );
+        assert_eq!(
+            crate::terminal::split_title::with_tooltip_header("PVE", "Customer1 / PVE"),
+            "Customer1 / PVE"
+        );
+    }
+}
+
+/// The tab indicator slot: which state it shows, and when that state goes.
+/// Each test initialises GTK, which a process does on one thread only, so
+/// each runs in a process of its own (`scripts/run-ignored-gui-tests.sh`).
+#[cfg(test)]
+mod tab_indicator_tests {
+    use gtk4::prelude::*;
+    use libadwaita as adw;
+    use uuid::Uuid;
+
+    use crate::i18n::i18n;
+    use crate::terminal::TerminalNotebook;
+
+    /// Adds an embedded tab for `session` and returns its page.
+    fn add_tab(notebook: &TerminalNotebook, session: Uuid) -> adw::TabPage {
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        notebook.add_embedded_session_tab(session, Uuid::from_u128(9), "s", "vnc", &content, None);
+        page_of(notebook, session)
+    }
+
+    /// The page the notebook keeps for `session`.
+    fn page_of(notebook: &TerminalNotebook, session: Uuid) -> adw::TabPage {
+        notebook
+            .sessions_map()
+            .borrow()
+            .get(&session)
+            .cloned()
+            .expect("the session has a tab")
+    }
+
+    /// Whether a tab's indicator is the View Only eye: the generated icon,
+    /// with its tooltip.
+    fn shows_the_eye(page: &adw::TabPage) -> bool {
+        let eye = crate::split_view::create_view_only_icon(16).expect("the eye icon is built");
+        page.indicator_icon()
+            .is_some_and(|icon| icon.equal(Some(&eye)))
+            && page.indicator_tooltip().as_str() == i18n("View Only")
+    }
+
+    /// Whether the page's indicator is the generated red disconnected mark,
+    /// with its tooltip.
+    fn shows_the_disconnected_mark(page: &adw::TabPage) -> bool {
+        let mark = crate::split_view::create_disconnected_icon(16).expect("the mark is built");
+        page.indicator_icon()
+            .is_some_and(|icon| icon.equal(Some(&mark)))
+            && page.indicator_tooltip().as_str() == i18n("Session disconnected")
+    }
+
+    /// The theme icon a tab's indicator shows: the command notification is a
+    /// theme icon, the eye and the offline mark are not.
+    fn themed_indicator(page: &adw::TabPage) -> Option<String> {
+        page.indicator_icon()
+            .and_downcast::<gtk4::gio::ThemedIcon>()
+            .and_then(|icon| icon.names().first().map(ToString::to_string))
+    }
+
+    /// The View Only eye is the tab's indicator icon (the generated eye, with
+    /// a "View Only" tooltip) and the title carries no emoji, so the state
+    /// shows whatever emoji fonts are installed. The offline mark outranks the
+    /// eye while it lasts, and the eye comes back on reconnect.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn the_view_only_eye_is_the_tabs_indicator_icon() {
+        if adw::init().is_err() {
+            return;
+        }
+        let notebook = TerminalNotebook::new(false);
+        let session = Uuid::from_u128(61);
+        let page = add_tab(&notebook, session);
+
+        notebook.set_view_only_marker(session, true);
+        assert!(
+            shows_the_eye(&page),
+            "the View Only eye must be the tab's indicator icon"
+        );
+        assert_eq!(
+            page.title().as_str(),
+            "s",
+            "the title must stay free of the eye emoji"
+        );
+
+        notebook.set_view_only_marker(session, false);
+        assert!(
+            page.indicator_icon().is_none(),
+            "toggling off must clear the indicator"
+        );
+
+        notebook.set_view_only_marker(session, true);
+        notebook.mark_tab_disconnected(session);
+        assert!(
+            shows_the_disconnected_mark(&page),
+            "the offline mark outranks the eye"
+        );
+        notebook.mark_tab_connected(session);
+        assert!(shows_the_eye(&page), "reconnecting must bring the eye back");
+    }
+
+    /// Switching to a tab runs [`TerminalNotebook::acknowledge_tab`] (from the
+    /// window's tab-selection handler), and it must leave the View Only eye in
+    /// place: the acknowledgement used to clear the whole indicator slot, so
+    /// selecting a View Only tab wiped its eye. A command notification
+    /// outranks the eye until the acknowledgement clears it, together with
+    /// `needs-attention`.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn the_tab_switch_acknowledgement_keeps_the_view_only_eye() {
+        if adw::init().is_err() {
+            return;
+        }
+        let notebook = TerminalNotebook::new(false);
+        let session = Uuid::from_u128(62);
+        let page = add_tab(&notebook, session);
+        notebook.set_view_only_marker(session, true);
+
+        notebook.acknowledge_tab(session);
+        assert!(
+            shows_the_eye(&page),
+            "selecting a View Only tab must keep its eye"
+        );
+
+        notebook.set_tab_notification(session, "object-select-symbolic", "");
+        page.set_needs_attention(true);
+        assert_eq!(
+            themed_indicator(&page).as_deref(),
+            Some("object-select-symbolic"),
+            "a command notification outranks the eye"
+        );
+        notebook.acknowledge_tab(session);
+        assert!(
+            shows_the_eye(&page),
+            "the acknowledgement must clear the notification and keep the eye"
+        );
+        assert!(!page.needs_attention());
+        assert!(
+            !notebook
+                .notification_indicators
+                .borrow()
+                .contains_key(&session)
+        );
+    }
+
+    /// A command notification belongs to its tab page. It goes when the page
+    /// does, whether the session moves into a split (its tab is parked) or
+    /// ends, and a session without a tab records none. A restored tab shows
+    /// the lasting state at once, the View Only eye here.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run with xvfb-run -a scripts/run-ignored-gui-tests.sh"]
+    fn a_notification_leaves_with_its_tab_and_a_restored_tab_shows_the_eye() {
+        if adw::init().is_err() {
+            return;
+        }
+        let notebook = TerminalNotebook::new(false);
+        let session = Uuid::from_u128(63);
+        add_tab(&notebook, session);
+        notebook.set_view_only_marker(session, true);
+        notebook.set_tab_notification(session, "dialog-information-symbolic", "");
+        let recorded = |notebook: &TerminalNotebook| {
+            notebook
+                .notification_indicators
+                .borrow()
+                .contains_key(&session)
+        };
+
+        notebook.park_session_tab(session);
+        assert!(
+            !recorded(&notebook),
+            "parking must drop the notification with the page"
+        );
+        notebook.set_tab_notification(session, "dialog-information-symbolic", "");
+        assert!(
+            !recorded(&notebook),
+            "a session without a tab must record no notification"
+        );
+
+        assert!(notebook.restore_session_tab(session));
+        assert!(
+            shows_the_eye(&page_of(&notebook, session)),
+            "a restored tab must show its eye at once"
+        );
+
+        notebook.set_tab_notification(session, "dialog-information-symbolic", "");
+        assert!(recorded(&notebook));
+        notebook.close_tab(session);
+        assert!(!recorded(&notebook), "closing must drop the notification");
+        assert!(
+            !notebook.is_view_only_session(session),
+            "closing must end the View Only state"
+        );
     }
 }

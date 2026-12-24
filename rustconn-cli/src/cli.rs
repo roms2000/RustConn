@@ -1,6 +1,7 @@
 //! CLI argument parsing types using `clap`.
 
 use std::io::IsTerminal;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -32,6 +33,19 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_color: bool,
 
+    /// Exit with 3 when a connection is not found, 4 when RustConn refuses to
+    /// start a command and 5 when a command ran and failed (default: 2, 1 or 2
+    /// and 2). A group that is not found stays 1. Also set by
+    /// RUSTCONN_DETAILED_EXIT_CODES=1 (or true, yes, on)
+    #[arg(
+        long,
+        global = true,
+        env = "RUSTCONN_DETAILED_EXIT_CODES",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub detailed_exit_codes: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -50,9 +64,13 @@ pub enum Commands {
         #[arg(short, long)]
         protocol: Option<String>,
 
-        /// Filter connections by group name
+        /// Filter connections by group name (the group's own connections;
+        /// add --recursive for its sub-groups' too)
         #[arg(short, long)]
         group: Option<String>,
+        /// With --group, also list the connections of every sub-group
+        #[arg(short, long, requires = "group")]
+        recursive: bool,
 
         /// Filter connections by tag
         #[arg(short, long)]
@@ -124,8 +142,14 @@ pub enum Commands {
         /// array of connections — or `-` for stdin. Adds every definition in
         /// one invocation and reports how many were added and which were
         /// skipped. Mutually exclusive with the single-connection flags.
+        /// Schema and examples: see Bulk add in docs/CLI_REFERENCE.md.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["name", "host"])]
         from_file: Option<String>,
+        /// Print only the new connection's UUID on stdout, for scripts:
+        /// id=$(rustconn-cli add ... --print-id). The other messages go to
+        /// stderr.
+        #[arg(long, conflicts_with = "from_file")]
+        print_id: bool,
 
         /// Serial device path (e.g., /dev/ttyUSB0). Alias for --host
         /// with serial protocol
@@ -136,8 +160,9 @@ pub enum Commands {
         #[arg(long, default_value = "115200")]
         baud_rate: Option<u32>,
 
-        /// Custom icon (emoji/unicode or GTK icon name, e.g. "🏢",
-        /// "starred-symbolic")
+        /// Custom icon: an emoji ("🏢"), an icon theme name
+        /// ("starred-symbolic") or a bundled Font Awesome brand
+        /// ("fa-brands-ubuntu-symbolic", fa-brands-NAME-symbolic)
         #[arg(long)]
         icon: Option<String>,
 
@@ -228,6 +253,11 @@ pub enum Commands {
         /// Placeholders: {host}, {user}, {port}
         #[arg(long, value_name = "COMMAND")]
         custom_command: Option<String>,
+
+        /// Keep a local shell open after the generic command finishes
+        /// (for --provider generic; one-shot commands such as `aws sso login`)
+        #[arg(long, value_name = "BOOL")]
+        keep_shell: Option<bool>,
 
         /// Existing SSH connection name or UUID to use as a jump host
         /// (sets jump_host_id for SSH/RDP/VNC/SPICE/SFTP connections)
@@ -394,6 +424,11 @@ pub enum Commands {
         #[arg(long)]
         rdp_smart_sizing: bool,
 
+        /// Start the embedded RDP session in View Only mode (no keyboard/mouse input).
+        /// Has no effect on the external client
+        #[arg(long)]
+        rdp_view_only: bool,
+
         /// RDP keyboard layout override (Windows KLID, e.g. 0x00000409 for US)
         #[arg(long, value_name = "KLID")]
         keyboard_layout: Option<u32>,
@@ -459,6 +494,16 @@ pub enum Commands {
         /// Default: auto-detect. An unavailable choice falls back to auto-detection.
         #[arg(long, value_name = "NAME")]
         vnc_viewer: Option<String>,
+
+        /// How the embedded VNC client sizes the server's desktop: fit-window
+        /// (default), fixed (needs --vnc-resolution) or server. Embedded client only
+        #[arg(long, value_name = "MODE", value_parser = ["fit-window", "fixed", "server"])]
+        vnc_desktop_size: Option<String>,
+
+        /// Fixed VNC desktop size as WIDTHxHEIGHT, e.g. 720x1280 (portrait).
+        /// Implies --vnc-desktop-size fixed
+        #[arg(long, value_name = "WxH")]
+        vnc_resolution: Option<String>,
 
         // --- SPICE-specific flags ---
         /// Enable SPICE TLS encryption
@@ -714,7 +759,16 @@ pub enum Commands {
     #[command(about = "Test connectivity to a connection")]
     Test {
         /// Connection name or ID (use "all" to test all connections)
-        name: String,
+        #[arg(required_unless_present = "group")]
+        name: Option<String>,
+        /// Test the connections of this group, chosen as `list --group`
+        /// chooses them (the group's own connections; add --recursive for
+        /// its sub-groups' too)
+        #[arg(short, long, conflicts_with = "name")]
+        group: Option<String>,
+        /// With --group, also test the connections of every sub-group
+        #[arg(short, long, requires = "group")]
+        recursive: bool,
 
         /// Connection timeout in seconds
         #[arg(short, long, default_value = "10")]
@@ -786,8 +840,9 @@ pub enum Commands {
         #[arg(long)]
         baud_rate: Option<u32>,
 
-        /// Custom icon (emoji/unicode or GTK icon name, e.g. "🏢",
-        /// "starred-symbolic")
+        /// Custom icon: an emoji ("🏢"), an icon theme name
+        /// ("starred-symbolic") or a bundled Font Awesome brand
+        /// ("fa-brands-ubuntu-symbolic", fa-brands-NAME-symbolic)
         #[arg(long)]
         icon: Option<String>,
 
@@ -876,6 +931,11 @@ pub enum Commands {
         /// Generic command template (for --provider generic)
         #[arg(long, value_name = "COMMAND")]
         custom_command: Option<String>,
+
+        /// Keep a local shell open after the generic command finishes
+        /// (for --provider generic; one-shot commands such as `aws sso login`)
+        #[arg(long, value_name = "BOOL")]
+        keep_shell: Option<bool>,
 
         /// Existing SSH connection name or UUID to use as a jump host
         /// (sets jump_host_id for SSH/RDP/VNC/SPICE/SFTP connections)
@@ -1058,6 +1118,11 @@ pub enum Commands {
         #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
         rdp_smart_sizing: Option<bool>,
 
+        /// RDP View Only mode for the embedded client (no keyboard/mouse input). Bare flag
+        /// enables; `false` gives input back. Has no effect on the external client
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        rdp_view_only: Option<bool>,
+
         /// RDP keyboard layout override (Windows KLID, e.g. 0x00000409 for US)
         #[arg(long, value_name = "KLID")]
         keyboard_layout: Option<u32>,
@@ -1128,6 +1193,16 @@ pub enum Commands {
         /// Default: auto-detect. An unavailable choice falls back to auto-detection.
         #[arg(long, value_name = "NAME")]
         vnc_viewer: Option<String>,
+
+        /// How the embedded VNC client sizes the server's desktop: fit-window
+        /// (default), fixed (needs --vnc-resolution) or server. Embedded client only
+        #[arg(long, value_name = "MODE", value_parser = ["fit-window", "fixed", "server"])]
+        vnc_desktop_size: Option<String>,
+
+        /// Fixed VNC desktop size as WIDTHxHEIGHT, e.g. 720x1280 (portrait).
+        /// Implies --vnc-desktop-size fixed
+        #[arg(long, value_name = "WxH")]
+        vnc_resolution: Option<String>,
 
         // --- SPICE-specific flags ---
         /// SPICE TLS encryption. Bare flag enables; `false` disables
@@ -1448,6 +1523,50 @@ pub enum Commands {
         /// jump host (StrictHostKeyChecking=accept-new); a changed key is still refused
         #[arg(long)]
         accept_new_host_keys: bool,
+
+        /// `json` prints one JSON document with each host's exit code, stdout,
+        /// stderr and timed_out instead of the output lines; the default prints
+        /// the lines (`table` is the same)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Run one command on one SSH connection, without a script file. It is
+    /// `run-script` for a one-line script: the same host key rules, `--yes`
+    /// and saved-password handling.
+    #[command(about = "Run one command on one SSH connection (non-interactive)")]
+    RunCommand {
+        /// Connection name or UUID to run on
+        #[arg(value_name = "NAME|UUID")]
+        name: String,
+
+        /// The command, after `--`; the words are joined with spaces and run by
+        /// bash on the host, so quote what the host's shell must see as one word
+        #[arg(
+            last = true,
+            required = true,
+            value_name = "COMMAND",
+            allow_hyphen_values = true
+        )]
+        command: Vec<String>,
+
+        /// Time limit, in seconds
+        #[arg(long, default_value_t = rustconn_core::remote_script::DEFAULT_HOST_TIMEOUT.as_secs())]
+        timeout: u64,
+
+        /// Do not ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+
+        /// Record a host key seen for the first time, on the target and on every
+        /// jump host (StrictHostKeyChecking=accept-new); a changed key is still refused
+        #[arg(long)]
+        accept_new_host_keys: bool,
+
+        /// `json` prints one JSON document with the exit code, stdout, stderr and
+        /// timed_out instead of the output lines (the same document as run-script)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
     },
 
     /// Manage connection clusters
@@ -1580,6 +1699,18 @@ pub enum Commands {
     /// Manage optional media codecs
     #[command(subcommand, about = "Manage optional media codecs (H.264 for RDP GFX)")]
     Codec(CodecCommands),
+
+    /// Bind a privileged UDP port and hand it to the GUI that asked for it
+    #[command(hide = true)]
+    TftpBind {
+        /// Unix socket the GUI is listening on
+        #[arg(long)]
+        socket: PathBuf,
+
+        /// Address to bind, e.g. 127.0.0.1:69
+        #[arg(long)]
+        addr: SocketAddr,
+    },
 }
 
 /// Codec management subcommands.
@@ -1938,8 +2069,9 @@ pub enum GroupCommands {
         #[arg(short, long)]
         description: Option<String>,
 
-        /// Custom icon (emoji/unicode or GTK icon name, e.g. "🏢",
-        /// "starred-symbolic")
+        /// Custom icon: an emoji ("🏢"), an icon theme name
+        /// ("starred-symbolic") or a bundled Font Awesome brand
+        /// ("fa-brands-ubuntu-symbolic", fa-brands-NAME-symbolic)
         #[arg(long)]
         icon: Option<String>,
 
@@ -1949,11 +2081,24 @@ pub enum GroupCommands {
         offer_as_jump_host: Option<String>,
     },
 
-    /// Delete a group
-    #[command(about = "Delete a connection group")]
+    /// Delete a group. Without --cascade its connections become ungrouped and
+    /// its child groups move to its parent; the group goes to the trash.
+    #[command(
+        about = "Delete a connection group",
+        long_about = "Delete a connection group. Without --cascade its connections become \
+                      ungrouped and its child groups move to its parent; the group goes to \
+                      the trash"
+    )]
     Delete {
         /// Group name or ID
         name: String,
+        /// Also delete every descendant group and every connection in them;
+        /// all of it goes to the trash. Asks for confirmation unless --force
+        #[arg(long)]
+        cascade: bool,
+        /// Skip the --cascade confirmation prompt
+        #[arg(short, long, requires = "cascade")]
+        force: bool,
     },
 
     /// Add a connection to a group
@@ -1998,7 +2143,8 @@ pub enum GroupCommands {
         #[arg(long)]
         description: Option<String>,
 
-        /// Custom icon (emoji or GTK icon name)
+        /// Custom icon: an emoji, an icon theme name or a bundled Font
+        /// Awesome brand (fa-brands-NAME-symbolic); an empty value clears it
         #[arg(long)]
         icon: Option<String>,
 
@@ -2480,14 +2626,37 @@ pub enum DynamicFolderCommands {
     },
 
     /// Set (create or update) a dynamic folder on a group
-    #[command(about = "Configure a dynamic folder script on a group")]
+    #[command(about = "Configure a dynamic folder script, or a Proxmox VE host, on a group")]
     Set {
         /// Group name or ID
         name: String,
 
         /// Shell script to execute (run via sh -c)
-        #[arg(short, long)]
-        script: String,
+        #[arg(short, long, required_unless_present = "proxmox_host")]
+        script: Option<String>,
+
+        /// List the VMs and containers of this Proxmox VE host instead of
+        /// running a script; the folder's key or password is used to log in
+        #[arg(long, conflicts_with_all = ["script", "workdir"])]
+        proxmox_host: Option<String>,
+
+        /// SSH port of the Proxmox host
+        #[arg(long, default_value = "22", requires = "proxmox_host")]
+        proxmox_port: u16,
+
+        /// SSH user on the Proxmox host: root, or a user that may use sudo
+        #[arg(long, default_value = "root", requires = "proxmox_host")]
+        proxmox_user: String,
+
+        /// Do not open VMs over SSH through the Proxmox host; try them only
+        /// directly from this computer
+        #[arg(long, requires = "proxmox_host")]
+        proxmox_no_jump: bool,
+
+        /// Do not fall back to a VM's serial console (qm terminal) when it
+        /// has no SSH route
+        #[arg(long, requires = "proxmox_host")]
+        proxmox_no_serial: bool,
 
         /// Working directory for the script
         #[arg(short, long)]

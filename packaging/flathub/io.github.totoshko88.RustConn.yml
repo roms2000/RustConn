@@ -81,8 +81,8 @@ modules:
       - -DFASTFLOAT_TEST=OFF
     sources:
       - type: archive
-        url: https://github.com/fastfloat/fast_float/archive/refs/tags/v8.3.3.tar.gz
-        sha256: 4dd695f051893c8218faf2ed9871fa4a4990aa6aee2d3190ed7bfa2e83092245
+        url: https://github.com/fastfloat/fast_float/archive/refs/tags/v9.0.1.tar.gz
+        sha256: d17f29096a4a05562eff5f9480deac1173ba860c39c44e46e974de7536a5ae8c
 
   - name: vte
     buildsystem: meson
@@ -96,8 +96,8 @@ modules:
       - -Ddocs=false
     sources:
       - type: archive
-        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.1.tar.xz
-        sha256: aca1caa8478aebcdbb1d67897fb3511eb7601debae6810e16a15b6fa25f31ac8
+        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.3.tar.xz
+        sha256: eb3cfccf16d394956ab3f339115aa20b0c736ffbd279daf980a660deb70f985d
         # The 0.80.5 ceiling was lifted in 0.23.2. The pinned evidence was that
         # the maintainer's macOS build ran against Homebrew's VTE 0.84.1 daily
         # and that vte4 0.10 uses only 0.78 API. Verified on Linux after the
@@ -148,8 +148,8 @@ modules:
       - install -Dm755 picocom /app/bin/picocom
     sources:
       - type: archive
-        url: https://gitlab.com/wsakernel/picocom/-/archive/3.1/picocom-3.1.tar.gz
-        sha256: e6761ca932ffc6d09bd6b11ff018bdaf70b287ce518b3282d29e0270e88420bb
+        url: https://gitlab.com/wsakernel/picocom/-/archive/2024-07/picocom-2024-07.tar.gz
+        sha256: 4379de2ec591a5848123f37ccdbc7fbeee6dd3520ef1ce4119d84202fc268a17
         x-checker-data:
           type: anitya
           project-id: 3634
@@ -302,8 +302,8 @@ modules:
       - -DWITH_RDTK=OFF
     sources:
       - type: archive
-        url: https://pub.freerdp.com/releases/freerdp-3.33.1.tar.xz
-        sha256: 0248c0d70cba3c2d2e1203eefff39c1bda369518d4cd1006c074461a9b9f7c49
+        url: https://pub.freerdp.com/releases/freerdp-3.35.0.tar.xz
+        sha256: 67fcd6a45d752fccfecdf098089ada262b448fd3bcede7da9d38219cf3f72313
         x-checker-data:
           type: anitya
           project-id: 10442
@@ -381,7 +381,7 @@ modules:
         # chicken-and-egg problem and any placeholder would be a fake pin.
         # The immutable commit is added once the tag exists — by hand or by the
         # Flathub bot — in the Flathub repository, not here.
-        tag: v0.26.9
+        tag: v0.29.3
         x-checker-data:
           type: git
           tag-pattern: ^v([\d.]+)$

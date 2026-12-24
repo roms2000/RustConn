@@ -1,6 +1,7 @@
 //! Command handler modules for the CLI.
 
 mod add;
+mod backend_profile;
 mod bulk_add;
 mod cloud_sync;
 mod cluster;
@@ -37,6 +38,7 @@ mod sync;
 mod tag;
 mod template;
 mod test;
+mod tftp_bind;
 mod update;
 mod variable;
 mod wol;
@@ -62,12 +64,14 @@ pub fn dispatch(
             format,
             protocol,
             group,
+            recursive,
             tag,
         } => list::cmd_list(
             config_path,
             crate::cli::OutputFormat::effective(format),
             protocol.as_deref(),
             group.as_deref(),
+            recursive,
             tag.as_deref(),
         ),
         #[cfg(feature = "client-launch")]
@@ -82,6 +86,7 @@ pub fn dispatch(
             key,
             auth_method,
             from_file,
+            print_id,
             device,
             baud_rate,
             icon,
@@ -105,6 +110,7 @@ pub fn dispatch(
             boundary_target,
             boundary_addr,
             custom_command,
+            keep_shell,
             jump_host,
             fallback_jump_host,
             keep_alive_interval,
@@ -141,6 +147,7 @@ pub fn dispatch(
             kdc_address,
             rdp_no_dynamic_resolution,
             rdp_smart_sizing,
+            rdp_view_only,
             keyboard_layout,
             audio_redirect,
             audio_mode,
@@ -157,6 +164,8 @@ pub fn dispatch(
             vnc_toolbar,
             vnc_custom_arg,
             vnc_viewer,
+            vnc_desktop_size,
+            vnc_resolution,
             spice_tls,
             spice_ca_cert,
             spice_skip_cert_verify,
@@ -226,6 +235,7 @@ pub fn dispatch(
                     protocol: &protocol,
                     user: user.as_deref(),
                     password_stdin,
+                    print_id,
                     key: key.as_deref(),
                     auth_method: auth_method.as_deref(),
                     device: device.as_deref(),
@@ -251,6 +261,7 @@ pub fn dispatch(
                     boundary_target: boundary_target.as_deref(),
                     boundary_addr: boundary_addr.as_deref(),
                     custom_command: custom_command.as_deref(),
+                    keep_shell,
                     jump_host: jump_host.as_deref(),
                     fallback_jump_hosts: &fallback_jump_host,
                     keep_alive_interval,
@@ -287,6 +298,7 @@ pub fn dispatch(
                     kdc_address: kdc_address.as_deref(),
                     rdp_no_dynamic_resolution,
                     rdp_smart_sizing,
+                    rdp_view_only,
                     keyboard_layout,
                     audio_redirect,
                     audio_mode: audio_mode.as_deref(),
@@ -303,6 +315,8 @@ pub fn dispatch(
                     vnc_toolbar,
                     vnc_custom_arg: &vnc_custom_arg,
                     vnc_viewer: vnc_viewer.as_deref(),
+                    vnc_desktop_size: vnc_desktop_size.as_deref(),
+                    vnc_resolution: vnc_resolution.as_deref(),
                     spice_tls,
                     spice_ca_cert: spice_ca_cert.as_deref(),
                     spice_skip_cert_verify,
@@ -399,14 +413,28 @@ pub fn dispatch(
         } => export_import::cmd_import(config_path, format, file.as_deref(), auto, dry_run),
         Commands::Test {
             name,
+            group,
+            recursive,
             timeout,
             format,
-        } => test::cmd_test(
-            config_path,
-            &name,
-            timeout,
-            crate::cli::OutputFormat::effective(format),
-        ),
+        } => {
+            // clap requires exactly one of the two.
+            let target = match (name.as_deref(), group.as_deref()) {
+                (_, Some(group)) => test::Target::Group { group, recursive },
+                (Some(name), None) => test::Target::Name(name),
+                (None, None) => {
+                    return Err(CliError::Config(
+                        "test needs a connection name or --group".to_string(),
+                    ));
+                }
+            };
+            test::cmd_test(
+                config_path,
+                target,
+                timeout,
+                crate::cli::OutputFormat::effective(format),
+            )
+        }
         Commands::Delete { name, force } => delete::cmd_delete(config_path, &name, force),
         Commands::Show { name, format } => show::cmd_show(
             config_path,
@@ -444,6 +472,7 @@ pub fn dispatch(
             boundary_target,
             boundary_addr,
             custom_command,
+            keep_shell,
             jump_host,
             fallback_jump_host,
             clear_fallback_jump_hosts,
@@ -483,6 +512,7 @@ pub fn dispatch(
             kdc_address,
             rdp_dynamic_resolution,
             rdp_smart_sizing,
+            rdp_view_only,
             keyboard_layout,
             audio_redirect,
             audio_mode,
@@ -499,6 +529,8 @@ pub fn dispatch(
             vnc_toolbar,
             vnc_custom_arg,
             vnc_viewer,
+            vnc_desktop_size,
+            vnc_resolution,
             spice_tls,
             spice_ca_cert,
             spice_skip_cert_verify,
@@ -584,6 +616,7 @@ pub fn dispatch(
                 boundary_target: boundary_target.as_deref(),
                 boundary_addr: boundary_addr.as_deref(),
                 custom_command: custom_command.as_deref(),
+                keep_shell,
                 jump_host: jump_host.as_deref(),
                 fallback_jump_hosts: &fallback_jump_host,
                 clear_fallback_jump_hosts,
@@ -623,6 +656,7 @@ pub fn dispatch(
                 kdc_address: kdc_address.as_deref(),
                 rdp_dynamic_resolution,
                 rdp_smart_sizing,
+                rdp_view_only,
                 keyboard_layout,
                 audio_redirect,
                 audio_mode: audio_mode.as_deref(),
@@ -639,6 +673,8 @@ pub fn dispatch(
                 vnc_toolbar,
                 vnc_custom_arg: &vnc_custom_arg,
                 vnc_viewer: vnc_viewer.as_deref(),
+                vnc_desktop_size: vnc_desktop_size.as_deref(),
+                vnc_resolution: vnc_resolution.as_deref(),
                 spice_tls,
                 spice_ca_cert: spice_ca_cert.as_deref(),
                 spice_skip_cert_verify,
@@ -721,10 +757,11 @@ pub fn dispatch(
             yes,
             same_password,
             accept_new_host_keys,
+            format,
         } => run_script::cmd_run_script(
             config_path,
             &run_script::RunScriptParams {
-                script: &script,
+                script: run_script::ScriptSource::File(&script),
                 connections: &connections,
                 groups: &groups,
                 parallel,
@@ -737,6 +774,33 @@ pub fn dispatch(
                 } else {
                     rustconn_core::ssh_tunnel::HopHostKeys::KnownOnly
                 },
+                output: run_script::run_output(format, run_script::ScriptSource::File(&script))?,
+            },
+        ),
+        Commands::RunCommand {
+            name,
+            command,
+            timeout,
+            yes,
+            accept_new_host_keys,
+            format,
+        } => run_script::cmd_run_script(
+            config_path,
+            &run_script::RunScriptParams {
+                script: run_script::ScriptSource::Command(&command.join(" ")),
+                connections: std::slice::from_ref(&name),
+                groups: &[],
+                parallel: 1,
+                timeout_secs: timeout,
+                assume_yes: yes,
+                quiet,
+                same_password: false,
+                host_keys: if accept_new_host_keys {
+                    rustconn_core::ssh_tunnel::HopHostKeys::AcceptNew
+                } else {
+                    rustconn_core::ssh_tunnel::HopHostKeys::KnownOnly
+                },
+                output: run_script::run_output(format, run_script::ScriptSource::Command(""))?,
             },
         ),
         Commands::Duplicate {
@@ -769,5 +833,6 @@ pub fn dispatch(
         Commands::Move { name, group } => move_cmd::cmd_move(config_path, &name, &group),
         Commands::Monitor(subcmd) => monitor::cmd_monitor(config_path, subcmd),
         Commands::Codec(subcmd) => codec::cmd_codec(subcmd),
+        Commands::TftpBind { socket, addr } => tftp_bind::cmd_tftp_bind(&socket, addr),
     }
 }

@@ -15,7 +15,10 @@ pub(super) fn grid_size(terminal: &Terminal) -> (u16, u16) {
 
 /// The text of the active screen's rows `first_row..=last_row`, with a
 /// wrapped line joined into one.
-fn rows_text(terminal: &Terminal, first_row: i64, last_row: i64) -> String {
+///
+/// The last row is read to the end: `text_range_format`'s end column bounds
+/// that row only, and `-1` there reads none of it.
+pub(super) fn rows_text(terminal: &Terminal, first_row: i64, last_row: i64) -> String {
     terminal
         .text_range_format(
             vte4::Format::Text,
@@ -182,19 +185,30 @@ impl TerminalNotebook {
     ///
     /// Runs on the GTK main thread for as long as the relay lives; when the
     /// relay is dropped the stream ends and this loop finishes on its own.
+    ///
+    /// The returned receiver reports `is_closed()` once the loop has fed the
+    /// last chunk to the terminal: [`super::watch_child_exit`] waits for it, so
+    /// the exit handler reads a screen that holds the child's final line.
     pub(super) fn deliver_output_to(
         &self,
         session_id: Uuid,
         terminal: &Terminal,
         output: pty_relay::OutputStream,
-    ) {
+    ) -> async_channel::Receiver<()> {
         let hold = selection_hold::SelectionHold::attach(terminal);
         let terminal = terminal.downgrade();
         let observers = Rc::clone(&self.output_observers);
+        let (drained_tx, drained_rx) = async_channel::bounded::<()>(1);
         glib::spawn_future_local(async move {
+            // Dropped when the loop ends, which closes `drained_rx`.
+            let _drained = drained_tx;
             // One filter per stream, because it has to remember a sequence split
             // across a chunk boundary and its state belongs to exactly one PTY.
             let mut osc52_filter = osc52::Osc52Filter::default();
+            // Removes the DECSETs with which a program would capture the
+            // mouse (Settings → Terminal → disable app mouse capture). One
+            // instance per stream, same reason as the OSC 52 filter above.
+            let mut mouse_filter = mouse_capture::MouseCaptureFilter::default();
             while let Ok(chunk) = output.recv().await {
                 hold.wait_while_selecting(|| terminal.upgrade().is_some_and(|t| t.has_selection()))
                     .await;
@@ -219,6 +233,20 @@ impl TerminalNotebook {
                 // offer must not survive in the session transcript either, which
                 // is exactly where the raw chunk used to leak it.
                 let filtered = osc52_filter.push(&chunk, &mut sink).to_vec();
+                let filtered = mouse_filter.push(&filtered);
+                if wheel_paging::enabled()
+                    && let Some(terminal) = &live_terminal
+                {
+                    // The program's mouse-tracking and alternate-screen state
+                    // as this pass left it: wheel paging stays out of the way
+                    // of programs that really own the mouse, and pages only
+                    // what the program itself made full-screen.
+                    wheel_paging::note_app_state(
+                        terminal,
+                        mouse_filter.mouse_tracking(),
+                        mouse_filter.alt_screen(),
+                    );
+                }
                 if let Some(terminal) = &live_terminal {
                     // A chunk can filter to nothing while the filter holds back
                     // the start of a sequence (a lone `ESC`, an OSC string that
@@ -255,6 +283,7 @@ impl TerminalNotebook {
                 }
             }
         });
+        drained_rx
     }
 
     /// Sends whatever the terminal reports as input to the session's PTY.

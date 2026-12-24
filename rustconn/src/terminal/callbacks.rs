@@ -149,10 +149,26 @@ impl TerminalNotebook {
 
     /// Fires the `on_tab_added` callback if set.
     pub(super) fn notify_tab_added(&self, session_id: Uuid, connection_id: Uuid) {
+        // Every creation path passes here with its session stored, so every
+        // protocol's tab is titled by the tab title format (issue #597) before
+        // a cluster group label or an observer sees it.
+        Self::retitle_session(&self.tab_chrome(), session_id);
+        // A creation path that holds the application state for writing leaves
+        // the format unread above; the queued pass titles the tab once it is
+        // released.
+        crate::window::request_tab_retitle(&self.tab_view);
+        // The connection is trying again in a tab of its own, so the tab
+        // saying why it failed before has served (issue #520).
+        self.close_failure_tab(connection_id);
+
         // Cluster membership is resolved here rather than in each creation path
         // so that every protocol is covered, and before the callback so an
         // observer sees the tab already labelled with its cluster.
         self.resolve_cluster_pending(connection_id, session_id);
+
+        // Every session tab passes here, so every protocol gets the same
+        // Ctrl+D rule for a session that is no longer running.
+        self.attach_session_ctrl_d(session_id);
 
         // Take the callback out to avoid holding a borrow across the call —
         // the callback may set `on_tab_added` itself, which borrows it too.

@@ -7,16 +7,16 @@ use crate::i18n::{i18n, i18n_f};
 
 /// Results of background CLI detection for all secret backends
 #[derive(Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "settings/flags struct mirrors persisted config 1:1; bools represent independent toggles, not a state machine"
-)]
 pub(crate) struct SecretCliDetection {
     pub keepassxc_version: Option<String>,
     pub bitwarden_installed: bool,
     pub bitwarden_cmd: String,
     pub bitwarden_version: Option<String>,
     pub bitwarden_status: Option<(String, &'static str)>,
+    /// The typed verdict `bitwarden_status` was rendered from, for callers that
+    /// must decide on it (the lock indicator and the startup banner) and so
+    /// must not compare the translated label.
+    pub bitwarden_vault: Option<BwVaultStatus>,
     pub onepassword_installed: bool,
     pub onepassword_cmd: String,
     pub onepassword_version: Option<String>,
@@ -29,13 +29,36 @@ pub(crate) struct SecretCliDetection {
     pub pass_status: Option<(String, &'static str)>,
     pub proton_pass_version: Option<String>,
     pub proton_pass_status: Option<(String, &'static str)>,
-    /// Whether `secret-tool` binary is available (for keyring operations)
-    pub secret_tool_available: bool,
     /// Fine-grained availability of the platform system-keyring backend
     /// (libsecret/Secret Service on Linux/BSD, Keychain on macOS). Lets the
     /// Secrets tab show whether the keyring is genuinely usable, not just
     /// whether the client binary exists (#201).
     pub system_keyring_availability: rustconn_core::secret::BackendAvailability,
+}
+
+impl SecretCliDetection {
+    /// Whether a "System keyring" storage choice can be accepted.
+    ///
+    /// The answer is the keyring backend's own probe, the one the Status row
+    /// shows. The storage combos used to ask whether the `secret-tool` program
+    /// was installed, which the backend has not needed since it reached the
+    /// Secret Service in process through `oo7`: a working keyring was refused on
+    /// a system without the program (Debian and Ubuntu ship it separately, as
+    /// `libsecret-tools`), and macOS needed its own exception.
+    pub(crate) fn keyring_available(&self) -> bool {
+        self.system_keyring_availability == rustconn_core::secret::BackendAvailability::Available
+    }
+
+    /// Records that the vault was unlocked after this detection ran.
+    ///
+    /// The Status row at the top of the page is recomputed from this snapshot
+    /// whenever the selected backend changes, so an unlock that only updated the
+    /// Vault Status label left the two rows disagreeing, and the stale "Locked"
+    /// came back after switching backends and returning.
+    pub(super) fn mark_bitwarden_unlocked(&mut self) {
+        self.bitwarden_status = Some(BwVaultStatus::Unlocked.to_status_pair());
+        self.bitwarden_vault = Some(BwVaultStatus::Unlocked);
+    }
 }
 
 /// Whether the selected backend can actually store and read a password.
@@ -117,6 +140,10 @@ pub(crate) struct LocalBackendState {
     pub kdbx_path: Option<std::path::PathBuf>,
     /// Whether the portable file's passphrase field has anything in it.
     pub portable_passphrase_entered: bool,
+    /// Whether the verdict is shown in the New Backend wizard, whose status page
+    /// has no switches or fields of its own. Hints then point to "the previous
+    /// step" and never to a control that exists only on the Settings page.
+    pub in_wizard: bool,
 }
 
 impl LocalBackendState {
@@ -130,6 +157,7 @@ impl LocalBackendState {
             kdbx_enabled: secrets.kdbx_enabled,
             kdbx_path: secrets.kdbx_path.clone(),
             portable_passphrase_entered: secrets.portable_passphrase.is_some(),
+            in_wizard: false,
         }
     }
 }
@@ -204,6 +232,22 @@ pub(crate) fn backend_readiness(
             if det.keepassxc_version.is_none() {
                 return BackendReadiness::NotInstalled;
             }
+            if local.in_wizard {
+                // A backend made here is a KeePass database by definition, so
+                // the wizard has no enable switch and only the file matters.
+                // Key file and password are asked when the database is opened,
+                // not when the profile is created.
+                return match local.kdbx_path.as_ref() {
+                    None => BackendReadiness::NeedsAction(i18n(
+                        "Choose a database file in the previous step",
+                    )),
+                    Some(path) if !path.exists() => BackendReadiness::NeedsAction(i18n_f(
+                        "Database file not found: {}",
+                        &[&path.display().to_string()],
+                    )),
+                    Some(_) => BackendReadiness::Ready(i18n("Database found")),
+                };
+            }
             if !local.kdbx_enabled {
                 return BackendReadiness::NeedsAction(i18n("Turn on KeePass integration below"));
             }
@@ -227,7 +271,12 @@ pub(crate) fn backend_readiness(
             if local.portable_passphrase_entered {
                 BackendReadiness::Ready(String::new())
             } else {
-                BackendReadiness::NeedsAction(i18n("Enter the file's passphrase below"))
+                let hint = if local.in_wizard {
+                    i18n("Enter the file's passphrase in the previous step")
+                } else {
+                    i18n("Enter the file's passphrase below")
+                };
+                BackendReadiness::NeedsAction(hint)
             }
         }
     }
@@ -294,6 +343,18 @@ pub(crate) fn detect_secret_backends(pass_store_dir: Option<String>) -> SecretCl
     detection
 }
 
+/// Records an unlock in the cached detection, so that the next
+/// [`detect_secret_backends`] (the main window's banner re-check, or reopening
+/// Settings) does not serve the "Locked" verdict taken before it, for up to
+/// [`DETECTION_CACHE_TTL`].
+pub(crate) fn note_bitwarden_unlocked() {
+    if let Ok(mut guard) = DETECTION_CACHE.lock()
+        && let Some((_, _, cached)) = guard.as_mut()
+    {
+        cached.mark_bitwarden_unlocked();
+    }
+}
+
 /// Probes every backend in parallel scoped threads.
 ///
 /// Each probe only spawns short-lived child processes (`--version`,
@@ -307,38 +368,42 @@ fn run_detection(pass_store_dir: Option<&str>) -> SecretCliDetection {
         let passbolt = scope.spawn(detect_passbolt);
         let pass = scope.spawn(move || detect_pass(pass_store_dir));
         let proton_pass = scope.spawn(detect_proton_pass);
-        let secret_tool = scope.spawn(detect_secret_tool);
         let keyring_avail = scope.spawn(detect_system_keyring_availability);
 
         let keepassxc_version = keepassxc.join().unwrap_or_default();
-        let (bitwarden_installed, bitwarden_cmd, bitwarden_version, bitwarden_status) = bitwarden
-            .join()
-            .unwrap_or_else(|_| (false, "bw".to_string(), None, None));
+        let (bitwarden_installed, bitwarden_cmd, bitwarden_version, bitwarden_vault) =
+            bitwarden.join().unwrap_or_else(|_| {
+                (
+                    false,
+                    rustconn_core::protocol::BW_CLI.name.to_string(),
+                    None,
+                    None,
+                )
+            });
         let (onepassword_installed, onepassword_cmd, onepassword_version, onepassword_status) =
-            onepassword
-                .join()
-                .unwrap_or_else(|_| (false, "op".to_string(), None, None));
+            onepassword.join().unwrap_or_else(|_| {
+                (
+                    false,
+                    rustconn_core::protocol::OP_CLI.name.to_string(),
+                    None,
+                    None,
+                )
+            });
         let (passbolt_installed, passbolt_version, passbolt_status, passbolt_server_url) =
             passbolt.join().unwrap_or_default();
         let (pass_version, pass_status) = pass.join().unwrap_or_default();
         let (proton_pass_version, proton_pass_status) = proton_pass.join().unwrap_or_default();
-        let secret_tool_available = secret_tool.join().unwrap_or_default();
         let system_keyring_availability = keyring_avail
             .join()
             .unwrap_or(rustconn_core::secret::BackendAvailability::ServiceUnavailable);
-        // macOS has no `secret-tool`: "System keyring" is the Keychain, reached
-        // through Security.framework. Gating the keyring choice on the binary
-        // reverted every such selection there and logged a false warning.
-        #[cfg(target_os = "macos")]
-        let secret_tool_available = secret_tool_available
-            || system_keyring_availability == rustconn_core::secret::BackendAvailability::Available;
 
         SecretCliDetection {
             keepassxc_version,
             bitwarden_installed,
             bitwarden_cmd,
             bitwarden_version,
-            bitwarden_status,
+            bitwarden_status: bitwarden_vault.as_ref().map(BwVaultStatus::to_status_pair),
+            bitwarden_vault,
             onepassword_installed,
             onepassword_cmd,
             onepassword_version,
@@ -351,7 +416,6 @@ fn run_detection(pass_store_dir: Option<&str>) -> SecretCliDetection {
             pass_status,
             proton_pass_version,
             proton_pass_status,
-            secret_tool_available,
             system_keyring_availability,
         }
     })
@@ -398,22 +462,27 @@ fn detect_keepassxc() -> Option<String> {
 }
 
 /// Detects the Bitwarden CLI: `(installed, cmd, version, status)`
-fn detect_bitwarden() -> (bool, String, Option<String>, Option<(String, &'static str)>) {
-    let mut bw_paths: Vec<String> = vec!["bw".to_string()];
+fn detect_bitwarden() -> (bool, String, Option<String>, Option<BwVaultStatus>) {
+    let bw = rustconn_core::protocol::BW_CLI;
+    let name = bw.name;
+    let mut bw_paths: Vec<String> = vec![name.to_string()];
     if !rustconn_core::flatpak::is_flatpak() {
-        bw_paths.extend(["/snap/bin/bw".to_string(), "/usr/local/bin/bw".to_string()]);
+        bw_paths.extend([
+            format!("/snap/bin/{name}"),
+            format!("/usr/local/bin/{name}"),
+        ]);
     }
     if let Some(cli_dir) = rustconn_core::cli_download::get_cli_install_dir() {
-        let flatpak_bw = cli_dir.join("bitwarden").join("bw");
+        let flatpak_bw = cli_dir.join("bitwarden").join(name);
         if flatpak_bw.exists() {
             bw_paths.push(flatpak_bw.to_string_lossy().to_string());
         }
     }
     let mut bitwarden_installed = false;
-    let mut bitwarden_cmd = "bw".to_string();
+    let mut bitwarden_cmd = name.to_string();
     for path in &bw_paths {
         if probe(
-            std::process::Command::new(path).arg("--version"),
+            std::process::Command::new(path).args(bw.version_args),
             "bw --version",
         )
         .is_some_and(|output| output.status.success())
@@ -423,17 +492,17 @@ fn detect_bitwarden() -> (bool, String, Option<String>, Option<(String, &'static
             break;
         }
     }
-    if !bitwarden_installed && let Some(path) = rustconn_core::which::find_in_path("bw") {
+    if !bitwarden_installed && let Some(path) = rustconn_core::which::find_in_path(name) {
         bitwarden_installed = true;
         bitwarden_cmd = path.display().to_string();
     }
     let bitwarden_version = if bitwarden_installed {
-        get_cli_version(&bitwarden_cmd, &["--version"])
+        get_cli_version(&bitwarden_cmd, bw.version_args)
     } else {
         None
     };
     let bitwarden_status = if bitwarden_installed {
-        Some(check_bitwarden_status_sync(&bitwarden_cmd).to_status_pair())
+        Some(check_bitwarden_status_sync(&bitwarden_cmd, None))
     } else {
         None
     };
@@ -448,21 +517,23 @@ fn detect_bitwarden() -> (bool, String, Option<String>, Option<(String, &'static
 
 /// Detects the 1Password CLI: `(installed, cmd, version, status)`
 fn detect_onepassword() -> (bool, String, Option<String>, Option<(String, &'static str)>) {
-    let mut op_paths: Vec<String> = vec!["op".to_string()];
+    let op = rustconn_core::protocol::OP_CLI;
+    let name = op.name;
+    let mut op_paths: Vec<String> = vec![name.to_string()];
     if !rustconn_core::flatpak::is_flatpak() {
-        op_paths.push("/usr/local/bin/op".to_string());
+        op_paths.push(format!("/usr/local/bin/{name}"));
     }
     if let Some(cli_dir) = rustconn_core::cli_download::get_cli_install_dir() {
-        let flatpak_op = cli_dir.join("1password").join("op");
+        let flatpak_op = cli_dir.join("1password").join(name);
         if flatpak_op.exists() {
             op_paths.push(flatpak_op.to_string_lossy().to_string());
         }
     }
     let mut onepassword_installed = false;
-    let mut onepassword_cmd = "op".to_string();
+    let mut onepassword_cmd = name.to_string();
     for path in &op_paths {
         if probe(
-            std::process::Command::new(path).arg("--version"),
+            std::process::Command::new(path).args(op.version_args),
             "op --version",
         )
         .is_some_and(|output| output.status.success())
@@ -472,12 +543,12 @@ fn detect_onepassword() -> (bool, String, Option<String>, Option<(String, &'stat
             break;
         }
     }
-    if !onepassword_installed && let Some(path) = rustconn_core::which::find_in_path("op") {
+    if !onepassword_installed && let Some(path) = rustconn_core::which::find_in_path(name) {
         onepassword_installed = true;
         onepassword_cmd = path.display().to_string();
     }
     let onepassword_version = if onepassword_installed {
-        get_cli_version(&onepassword_cmd, &["--version"])
+        get_cli_version(&onepassword_cmd, op.version_args)
     } else {
         None
     };
@@ -635,11 +706,12 @@ fn detect_pass(
 /// `find_in_path` also searches the sandbox CLI directory, where the Flatpak
 /// Components dialog installs `pass-cli`.
 pub(super) fn detect_proton_pass() -> (Option<String>, Option<(String, &'static str)>) {
-    let Some(pass_cli) = rustconn_core::which::find_in_path("pass-cli") else {
+    let pass = rustconn_core::protocol::PASS_CLI_CLI;
+    let Some(pass_cli) = rustconn_core::which::find_in_path(pass.name) else {
         return (None, None);
     };
     let pass_cli = pass_cli.to_string_lossy();
-    let Some(version) = get_cli_version(&pass_cli, &["--version"]) else {
+    let Some(version) = get_cli_version(&pass_cli, pass.version_args) else {
         return (None, None);
     };
     let mut cmd = std::process::Command::new(&*pass_cli);
@@ -668,11 +740,6 @@ pub(super) fn detect_proton_pass() -> (Option<String>, Option<(String, &'static 
         None => (i18n("Error checking status"), "error"),
     };
     (Some(version), Some(status))
-}
-
-/// Checks `secret-tool` availability (for system keyring operations)
-fn detect_secret_tool() -> bool {
-    rustconn_core::which::is_available("secret-tool")
 }
 
 /// Probes the platform system-keyring backend for fine-grained availability.
@@ -746,7 +813,7 @@ fn parse_version(output: &str) -> Option<String> {
 /// and its presentation are now separate things: this enum decides, and
 /// [`Self::to_status_pair`] renders.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum BwVaultStatus {
+pub(crate) enum BwVaultStatus {
     /// Unlocked, and the CLI has the vault key it needs to answer lookups.
     Unlocked,
     /// Logged in, but locked. The one state an unlock attempt can change.
@@ -769,7 +836,8 @@ impl BwVaultStatus {
         match self {
             Self::Unlocked => (i18n("Unlocked"), "success"),
             Self::Locked => (i18n("Locked"), "warning"),
-            Self::Unauthenticated => (i18n("Not logged in"), "error"),
+            // Not an error: an account that has not signed in yet.
+            Self::Unauthenticated => (i18n("Not signed in"), "warning"),
             Self::Other(raw) => (i18n_f("Status: {}", &[raw.as_str()]), "dim-label"),
             Self::Unparseable => (i18n("Unknown"), "dim-label"),
             Self::ProbeFailed => (i18n("Error checking status"), "error"),
@@ -835,19 +903,34 @@ impl BwVaultStatus {
 /// session. Before, every open of this page quietly re-unlocked it.
 ///
 /// [`BitwardenBackend::build_command`]: rustconn_core::secret::BitwardenBackend
-pub(super) fn check_bitwarden_status_sync(bw_cmd: &str) -> BwVaultStatus {
+pub(super) fn check_bitwarden_status_sync(
+    bw_cmd: &str,
+    dir: Option<&std::path::Path>,
+) -> BwVaultStatus {
     use secrecy::ExposeSecret;
 
     // ponytail: a stale held key is not recovered automatically; clearing the
     // session when a data command reports a locked vault is the upgrade (0.24).
-    if rustconn_core::secret::has_session_key() {
+    if rustconn_core::secret::has_session_key_in(dir) {
         return BwVaultStatus::Unlocked;
+    }
+
+    // A backend profile's account has a data directory of its own, which `bw`
+    // creates at the first sign-in. Until `data.json` is there nobody has
+    // signed in, and `bw status` can fail on the missing directory: that is
+    // "not signed in", not a failed check.
+    if dir.is_some_and(|dir| !dir.join("data.json").is_file()) {
+        return BwVaultStatus::Unauthenticated;
     }
 
     let mut cmd = std::process::Command::new(bw_cmd);
     cmd.env("PATH", rustconn_core::cli_download::get_extended_path());
+    // A backend profile's account lives in its own `bw` data directory.
+    if let Some(dir) = dir {
+        cmd.env("BITWARDENCLI_APPDATA_DIR", dir);
+    }
     cmd.args(["--nointeraction", "status"]);
-    if let Some(session) = rustconn_core::secret::get_session_key() {
+    if let Some(session) = rustconn_core::secret::get_session_key_in(dir) {
         cmd.env("BW_SESSION", session.expose_secret());
     }
 
@@ -952,7 +1035,10 @@ pub(super) fn read_passbolt_server_url_sync() -> Option<String> {
 mod readiness_tests {
     use rustconn_core::config::SecretBackendType;
 
-    use super::{BackendReadiness, LocalBackendState, backend_needs_probe, backend_readiness};
+    use super::{
+        BackendReadiness, LocalBackendState, SecretCliDetection, backend_needs_probe,
+        backend_readiness,
+    };
 
     /// Written out rather than derived, because `SecretBackendType` has no
     /// iterator and the point of these two tests is to notice a variant that was
@@ -976,6 +1062,79 @@ mod readiness_tests {
             kdbx_enabled: false,
             kdbx_path: None,
             portable_passphrase_entered: false,
+            in_wizard: false,
+        }
+    }
+
+    fn keepass_detection() -> SecretCliDetection {
+        SecretCliDetection {
+            keepassxc_version: Some("2.8.0".into()),
+            bitwarden_installed: false,
+            bitwarden_cmd: String::new(),
+            bitwarden_version: None,
+            bitwarden_status: None,
+            bitwarden_vault: None,
+            onepassword_installed: false,
+            onepassword_cmd: String::new(),
+            onepassword_version: None,
+            onepassword_status: None,
+            passbolt_installed: false,
+            passbolt_version: None,
+            passbolt_status: None,
+            passbolt_server_url: None,
+            pass_version: None,
+            pass_status: None,
+            proton_pass_version: None,
+            proton_pass_status: None,
+            system_keyring_availability: rustconn_core::secret::BackendAvailability::Available,
+        }
+    }
+
+    /// In the wizard the KeePass verdict follows the chosen file only: it never
+    /// mentions the Settings switch, and a missing file is reported by name.
+    #[test]
+    fn the_wizard_reports_the_keepass_file_not_a_switch() {
+        let det = keepass_detection();
+        let mut local = LocalBackendState {
+            in_wizard: true,
+            ..nothing_configured()
+        };
+        let verdict = |local: &LocalBackendState| {
+            backend_readiness(Some(&det), SecretBackendType::KeePassXc, local)
+        };
+        assert!(
+            matches!(verdict(&local), BackendReadiness::NeedsAction(t) if t.contains("previous step"))
+        );
+        local.kdbx_path = Some("/nonexistent/none.kdbx".into());
+        assert!(
+            matches!(verdict(&local), BackendReadiness::NeedsAction(t) if t.contains("not found"))
+        );
+        let file = std::env::temp_dir().join(format!("rc-wizard-{}.kdbx", std::process::id()));
+        std::fs::write(&file, b"x").expect("temp file");
+        local.kdbx_path = Some(file.clone());
+        assert!(matches!(verdict(&local), BackendReadiness::Ready(t) if t == "Database found"));
+        std::fs::remove_file(&file).ok();
+        // Settings page keeps its own wording.
+        let settings = nothing_configured();
+        assert!(
+            matches!(verdict(&settings), BackendReadiness::NeedsAction(t) if t.contains("Turn on"))
+        );
+    }
+
+    /// No wizard verdict points at a control "below" or "above" it.
+    #[test]
+    fn no_wizard_status_points_at_a_settings_control() {
+        let det = keepass_detection();
+        let local = LocalBackendState {
+            in_wizard: true,
+            ..nothing_configured()
+        };
+        for backend in ALL_BACKENDS {
+            let text = backend_readiness(Some(&det), backend, &local).label();
+            assert!(
+                !text.contains("below") && !text.contains("above"),
+                "{backend:?}: {text}"
+            );
         }
     }
 
@@ -1015,8 +1174,100 @@ mod readiness_tests {
 }
 
 #[cfg(test)]
+mod keyring_choice_tests {
+    use rustconn_core::secret::BackendAvailability;
+
+    use super::SecretCliDetection;
+
+    /// A detection in which only the system keyring probe says anything.
+    fn keyring_probe(system_keyring_availability: BackendAvailability) -> SecretCliDetection {
+        SecretCliDetection {
+            keepassxc_version: None,
+            bitwarden_installed: false,
+            bitwarden_cmd: String::new(),
+            bitwarden_version: None,
+            bitwarden_status: None,
+            bitwarden_vault: None,
+            onepassword_installed: false,
+            onepassword_cmd: String::new(),
+            onepassword_version: None,
+            onepassword_status: None,
+            passbolt_installed: false,
+            passbolt_version: None,
+            passbolt_status: None,
+            passbolt_server_url: None,
+            pass_version: None,
+            pass_status: None,
+            proton_pass_version: None,
+            proton_pass_status: None,
+            system_keyring_availability,
+        }
+    }
+
+    /// The storage combos accept "System keyring" when the keyring answered its
+    /// probe, and refuse it only when it did not. The detection has no
+    /// `secret-tool` field to consult any more, so nothing on `PATH` takes part.
+    #[test]
+    fn the_keyring_choice_follows_the_keyring_probe() {
+        assert!(keyring_probe(BackendAvailability::Available).keyring_available());
+        assert!(!keyring_probe(BackendAvailability::ServiceUnavailable).keyring_available());
+        assert!(!keyring_probe(BackendAvailability::ClientMissing).keyring_available());
+    }
+
+    /// After an unlock the snapshot says Ready, so the Status row and the Vault
+    /// Status row agree and stay that way when the page re-renders.
+    #[test]
+    fn an_unlock_turns_the_bitwarden_verdict_ready() {
+        use super::{BackendReadiness, BwVaultStatus, LocalBackendState, backend_readiness};
+        use rustconn_core::config::SecretBackendType;
+        let local = LocalBackendState {
+            kdbx_enabled: false,
+            kdbx_path: None,
+            portable_passphrase_entered: false,
+            in_wizard: false,
+        };
+        let mut detection = keyring_probe(BackendAvailability::Available);
+        detection.bitwarden_installed = true;
+        detection.bitwarden_status = Some(BwVaultStatus::Locked.to_status_pair());
+        assert!(matches!(
+            backend_readiness(Some(&detection), SecretBackendType::Bitwarden, &local),
+            BackendReadiness::NeedsAction(_)
+        ));
+        detection.mark_bitwarden_unlocked();
+        assert!(matches!(
+            backend_readiness(Some(&detection), SecretBackendType::Bitwarden, &local),
+            BackendReadiness::Ready(_)
+        ));
+    }
+}
+
+#[cfg(test)]
 mod bw_vault_status_tests {
     use super::{BwVaultStatus, check_bitwarden_status_sync};
+
+    /// A profile whose data directory is missing or has no `data.json` has no
+    /// account yet: `Unauthenticated`, without running `bw`.
+    #[test]
+    fn a_profile_without_an_account_is_not_signed_in() {
+        let missing_bw = "/nonexistent/rustconn-test/bw";
+        let dir = std::env::temp_dir().join(format!("rustconn-bw-{}", std::process::id()));
+        assert_eq!(
+            check_bitwarden_status_sync(missing_bw, Some(&dir)),
+            BwVaultStatus::Unauthenticated
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            check_bitwarden_status_sync(missing_bw, Some(&dir)),
+            BwVaultStatus::Unauthenticated
+        );
+        std::fs::write(dir.join("data.json"), "{}").unwrap();
+        assert_eq!(
+            check_bitwarden_status_sync(missing_bw, Some(&dir)),
+            BwVaultStatus::ProbeFailed
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(BwVaultStatus::Unauthenticated.to_status_pair().1, "warning");
+    }
 
     /// A held session answers `Unlocked` without running `bw`: the command path
     /// does not exist, so any spawn would come back as `ProbeFailed`. Without
@@ -1028,12 +1279,12 @@ mod bw_vault_status_tests {
         let missing_bw = "/nonexistent/rustconn-test/bw";
         rustconn_core::secret::clear_session_key();
         assert_eq!(
-            check_bitwarden_status_sync(missing_bw),
+            check_bitwarden_status_sync(missing_bw, None),
             BwVaultStatus::ProbeFailed
         );
 
         rustconn_core::secret::set_session_key(secrecy::SecretString::from("test-session"));
-        let with_session = check_bitwarden_status_sync(missing_bw);
+        let with_session = check_bitwarden_status_sync(missing_bw, None);
         rustconn_core::secret::clear_session_key();
         assert_eq!(with_session, BwVaultStatus::Unlocked);
         assert!(!BwVaultStatus::Unlocked.should_try_unlock());

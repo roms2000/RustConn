@@ -55,6 +55,8 @@ pub(crate) fn rdp_keyboard_hook_label(
 
 mod ask_prompt;
 mod backend_missing;
+pub mod backend_profiles;
+mod bitwarden_unlock;
 mod cluster;
 mod command_palette;
 pub(crate) mod connection;
@@ -63,7 +65,9 @@ pub mod credential_transfer;
 mod export;
 mod flatpak_components;
 mod history;
+pub mod icon_picker;
 mod import;
+pub(crate) mod install_client;
 mod kdbx_unlock;
 pub mod key_setup;
 pub mod key_unlock;
@@ -91,6 +95,7 @@ pub mod tunnel;
 pub mod tunnel_builder;
 mod variable_setup;
 mod variables;
+pub mod vault_entry;
 pub mod widgets;
 mod wol;
 mod workspace;
@@ -100,6 +105,9 @@ use std::rc::Rc;
 
 pub use ask_prompt::{show_ask_dialog, show_macro_ask_dialog};
 pub use backend_missing::{BackendMissingResponse, show_backend_missing_dialog};
+pub use bitwarden_unlock::{
+    BitwardenUnlockContext, BitwardenUnlockResponse, show_bitwarden_unlock_dialog,
+};
 pub use cluster::{ClusterCallback, ClusterDialog, ClusterListDialog, ClusterSummary};
 pub use command_palette::{CommandPaletteDialog, OpenTabInfo, SnippetSummary};
 pub use connection::ConnectionDialog;
@@ -108,6 +116,7 @@ pub use export::{ExportCallback, ExportDialog};
 pub use flatpak_components::{FlatpakComponentsDialog, should_show_flatpak_components_menu};
 pub use history::HistoryDialog;
 pub use import::ImportDialog;
+pub use install_client::present_missing_client;
 pub use kdbx_unlock::{KdbxUnlockResponse, show_kdbx_unlock_dialog};
 pub use log_viewer::LogViewerDialog;
 pub use network_scan::NetworkScanDialog;

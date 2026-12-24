@@ -151,6 +151,13 @@ impl ToastOverlay {
         }
     }
 
+    /// Wraps an overlay the window already owns, so actions running in that
+    /// window show their toast there instead of on the main window.
+    #[must_use]
+    pub fn from_overlay(overlay: adw::ToastOverlay) -> Self {
+        Self { overlay }
+    }
+
     /// Returns the overlay widget to add to the UI
     #[must_use]
     pub fn widget(&self) -> &adw::ToastOverlay {
@@ -313,6 +320,35 @@ fn find_toast_overlay(widget: &gui::Widget) -> Option<adw::ToastOverlay> {
     None
 }
 
+/// Shows an informational toast whose button runs `on_click`.
+///
+/// For a call to action that is not a named action, on the application's
+/// active window. Without an active window or toast overlay nothing is shown and the notice is
+/// logged.
+pub fn show_info_toast_with_button_on_active_window(
+    message: &str,
+    button_label: &str,
+    on_click: impl Fn(&gui::Window) + 'static,
+) {
+    let window = gui::gio::Application::default()
+        .and_then(|app| app.downcast::<gui::Application>().ok())
+        .and_then(|app| app.active_window());
+    let Some(window) = window else {
+        tracing::warn!(toast_message = %message, "No active window, cannot show toast");
+        return;
+    };
+    let overlay = window.child().and_then(|child| find_toast_overlay(&child));
+    let Some(overlay) = overlay else {
+        tracing::warn!(toast_message = %message, "No toast overlay, cannot show toast");
+        return;
+    };
+    let toast = plain_toast(message);
+    ToastType::Info.apply_to(&toast);
+    toast.set_button_label(Some(button_label));
+    toast.connect_button_clicked(move |_| on_click(&window));
+    overlay.add_toast(toast);
+}
+
 /// Helper to show an Undo toast on a window
 ///
 /// Undo is a shortcut for `win.undo-delete`. The deleted item stays in the
@@ -379,29 +415,6 @@ pub fn show_missing_cli_toast(window: &impl IsA<gui::Window>, message: &str) {
     }
 
     show_toast_on_window(window, message, ToastType::Error);
-}
-
-/// Helper to show a connection failure toast with a Retry button
-pub fn show_retry_toast_on_window(
-    window: &impl IsA<gui::Window>,
-    message: &str,
-    connection_id: &str,
-) {
-    if let Some(child) = window.child()
-        && let Some(overlay) = find_toast_overlay(&child)
-    {
-        let toast = plain_toast(message);
-        ToastType::Error.apply_to(&toast);
-        toast.set_button_label(Some(&crate::i18n::i18n("Retry")));
-        toast.set_action_name(Some("win.retry-connect"));
-        toast.set_action_target_value(Some(&glib::Variant::from(connection_id)));
-        let title_text = format!("{}: {}", crate::i18n::i18n("Error"), message);
-        toast.set_custom_title(Some(&ToastOverlay::build_toast_title_widget(
-            &title_text,
-            ToastType::Error,
-        )));
-        overlay.add_toast(toast);
-    }
 }
 
 /// Shows an error toast on the currently active application window.

@@ -79,8 +79,8 @@ modules:
       - -DFASTFLOAT_TEST=OFF
     sources:
       - type: archive
-        url: https://github.com/fastfloat/fast_float/archive/refs/tags/v8.3.3.tar.gz
-        sha256: 4dd695f051893c8218faf2ed9871fa4a4990aa6aee2d3190ed7bfa2e83092245
+        url: https://github.com/fastfloat/fast_float/archive/refs/tags/v9.0.1.tar.gz
+        sha256: d17f29096a4a05562eff5f9480deac1173ba860c39c44e46e974de7536a5ae8c
 
   - name: vte
     buildsystem: meson
@@ -94,8 +94,8 @@ modules:
       - -Ddocs=false
     sources:
       - type: archive
-        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.1.tar.xz
-        sha256: aca1caa8478aebcdbb1d67897fb3511eb7601debae6810e16a15b6fa25f31ac8
+        url: https://download.gnome.org/sources/vte/0.84/vte-0.84.3.tar.xz
+        sha256: eb3cfccf16d394956ab3f339115aa20b0c736ffbd279daf980a660deb70f985d
         # The 0.80.5 ceiling, lifted in 0.23.2.
         #
         # Three release notes in the 0.20 series stated that VTE "stays pinned
@@ -106,7 +106,7 @@ modules:
         #     API surface in use is still VTE 0.78's (vte4 0.10 binds no newer
         #     API), comfortably within the ABI VTE keeps across the 2.91 series.
         #   * The maintainer's macOS build runs against Homebrew's VTE 0.84.1
-        #     daily — the same release bundled here now.
+        #     daily — the release bundled here when the ceiling was lifted.
         #
         # Lifted together with the GNOME 51 runtime bump and the ladder's move to
         # vte-0-84. Verified on Linux after the bump: Local Shell, SSH, mc inside
@@ -156,8 +156,8 @@ modules:
       - install -Dm755 picocom /app/bin/picocom
     sources:
       - type: archive
-        url: https://gitlab.com/wsakernel/picocom/-/archive/3.1/picocom-3.1.tar.gz
-        sha256: e6761ca932ffc6d09bd6b11ff018bdaf70b287ce518b3282d29e0270e88420bb
+        url: https://gitlab.com/wsakernel/picocom/-/archive/2024-07/picocom-2024-07.tar.gz
+        sha256: 4379de2ec591a5848123f37ccdbc7fbeee6dd3520ef1ce4119d84202fc268a17
         x-checker-data:
           type: anitya
           project-id: 3634
@@ -310,8 +310,8 @@ modules:
       - -DWITH_RDTK=OFF
     sources:
       - type: archive
-        url: https://pub.freerdp.com/releases/freerdp-3.34.1.tar.xz
-        sha256: 147b51777d32ba3ca6ced850b859b15db5582af97cd25b54d638d03216dc5216
+        url: https://pub.freerdp.com/releases/freerdp-3.35.0.tar.xz
+        sha256: 67fcd6a45d752fccfecdf098089ada262b448fd3bcede7da9d38219cf3f72313
         x-checker-data:
           type: anitya
           project-id: 10442
@@ -359,7 +359,7 @@ modules:
         chmod +x /app/bin/cc-wrap
       # Rename deprecated cargo/config to config.toml
       - if [ -f cargo/config ]; then mv cargo/config cargo/config.toml; fi
-      # Features the GNOME 51 runtime backs. VTE comes from the bundled 0.84.1
+      # Features the GNOME 51 runtime backs. VTE comes from the bundled 0.84.3
       # module above; libadwaita and GTK come from the runtime. The `vte-0-84`
       # feature chain (0-78→0-80→0-82→0-84) is selected as the ladder's top rung;
       # the crate calls only 0.78 API, so the extra rungs are pure ceiling bumps.
@@ -388,5 +388,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/totoshko88/RustConn.git
-        tag: v0.26.9
+        tag: v0.29.3
       - cargo-sources.json

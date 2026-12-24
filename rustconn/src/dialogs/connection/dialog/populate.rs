@@ -84,9 +84,15 @@ impl ConnectionDialog {
     /// Populates the dialog with an existing connection for editing
     pub fn set_connection(&self, conn: &Connection) {
         self.dialog.set_title(&i18n("Edit Connection"));
+        // Back on the tab the previous edit ended on, so the same setting can be
+        // changed across several connections in a row (issue #537).
+        self.restore_last_tab();
         // Create becomes Save in edit mode
         self.save_button.set_label(&i18n("Save"));
         *self.editing_id.borrow_mut() = Some(conn.id);
+        self.dynamic_banner.set_revealed(conn.is_dynamic);
+        // Filling in from a vault entry is for a new connection only.
+        self.vault_import.borrow_mut().take();
 
         // A gateway this connection already uses stays pickable even if it opted
         // out of the lists (issue #465); otherwise saving would store "(None)".
@@ -174,13 +180,17 @@ impl ConnectionDialog {
             self.script_command_entry.set_text(cmd);
         }
 
-        // Per-connection KeePass database override (issue #411)
-        self.kdbx_override_entry.set_text(
-            &conn
-                .kdbx_path_override
-                .as_ref()
-                .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+        // Credential backend profile, and the KeePass database override
+        // (issue #411) that is chosen with it
+        self.secret_backend_picker.set(
+            conn.secret_backend,
+            conn.secret_backend_off,
+            conn.kdbx_path_override.clone(),
         );
+        // After the profile: choosing one clears the entry, which belongs to
+        // the account the profile was before.
+        self.vault_entry_row
+            .set(conn.vault_entry.clone(), conn.vault_entry_off);
 
         // Network mode — connection-level, so it is set for every protocol
         // rather than inside the SSH branch below (issue #301).
@@ -468,13 +478,10 @@ impl ConnectionDialog {
     ///
     /// Groups are displayed in a flat list with hierarchy indicated by indentation.
     /// The first item is always "(Root)" for connections without a group.
-    #[expect(
-        clippy::items_after_statements,
-        reason = "local helper introduced inline next to its only call site; hoisting would scatter related logic"
-    )]
+    /// Groups are placed as in the sidebar, so a group whose parent is gone, or
+    /// that is in a cycle of parents, has an entry too: without one, Save would
+    /// move a connection in that group to "(Root)".
     pub fn set_groups(&self, groups: &[rustconn_core::models::ConnectionGroup]) {
-        use rustconn_core::models::ConnectionGroup;
-
         // Populate full_groups_data
         {
             let mut full_map = self.full_groups_data.borrow_mut();
@@ -483,37 +490,9 @@ impl ConnectionDialog {
                 full_map.insert(group.id, group.clone());
             }
         }
+        self.secret_backend_picker.set_groups(groups);
 
-        // Build hierarchical group list
-        let mut groups_data: Vec<(Option<Uuid>, String)> = vec![(None, i18n("(Root)"))];
-
-        // Helper to add groups recursively with indentation
-        fn add_group_recursive(
-            group: &ConnectionGroup,
-            all_groups: &[ConnectionGroup],
-            groups_data: &mut Vec<(Option<Uuid>, String)>,
-            depth: usize,
-        ) {
-            let indent = "  ".repeat(depth);
-            groups_data.push((Some(group.id), format!("{}{}", indent, group.name)));
-
-            // Find and add children
-            let children: Vec<_> = all_groups
-                .iter()
-                .filter(|g| g.parent_id == Some(group.id))
-                .collect();
-            for child in children {
-                add_group_recursive(child, all_groups, groups_data, depth + 1);
-            }
-        }
-
-        // Start with root groups (no parent)
-        let root_groups: Vec<_> = groups.iter().filter(|g| g.parent_id.is_none()).collect();
-        for group in root_groups {
-            add_group_recursive(group, groups, &mut groups_data, 0);
-        }
-
-        self.set_groups_list(&groups_data);
+        self.set_groups_list(&crate::dialogs::widgets::group_choices(groups));
     }
 
     /// Sets the application-wide bastion tier, the outermost one a connection
@@ -1609,6 +1588,14 @@ impl ConnectionDialog {
         self.vnc_accept_certificate_check
             .set_active(vnc.accept_certificate);
         self.vnc_mptcp_check.set_active(vnc.mptcp);
+        self.vnc_desktop_size_dropdown
+            .set_selected(vnc.desktop_size.index());
+        if let Some(resolution) = &vnc.resolution {
+            self.vnc_resolution_width_spin
+                .set_value(f64::from(resolution.width));
+            self.vnc_resolution_height_spin
+                .set_value(f64::from(resolution.height));
+        }
     }
 
     pub(super) fn set_spice_config(&self, spice: &SpiceConfig) {
@@ -1775,6 +1762,8 @@ impl ConnectionDialog {
             ZeroTrustProviderConfig::Generic(cfg) => {
                 self.zt_generic_command_entry
                     .set_text(&cfg.command_template);
+                self.zt_generic_keep_shell_row
+                    .set_active(cfg.keep_shell_open);
             }
         }
 

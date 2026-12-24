@@ -476,17 +476,22 @@ impl MainWindow {
                                                         error = %e,
                                                         "Failed to save variable to vault"
                                                     );
+                                                    // The value just typed is gone and the
+                                                    // connection did not start: a dialog,
+                                                    // not a toast (gnome-hig.md).
                                                     if let Some(root) = notebook_var.widget().root()
                                                         && let Some(window) =
                                                             root.downcast_ref::<gtk4::Window>()
                                                     {
-                                                        crate::toast::show_toast_on_window(
+                                                        crate::alert::show_error(
                                                             window,
-                                                            &crate::i18n::i18n_f(
-                                                                "Failed to save variable to vault: {}",
-                                                                &[&e],
+                                                            &crate::i18n::i18n(
+                                                                "Variable Not Saved",
                                                             ),
-                                                            crate::toast::ToastType::Error,
+                                                            &crate::i18n::i18n_f(
+                                                                "The value of variable “{}” could not be saved, so the connection was not started: {}. Check the secret backend in Settings, then connect again.",
+                                                                &[&variable_name_owned, &e],
+                                                            ),
                                                         );
                                                     }
                                                     false
@@ -634,20 +639,26 @@ impl MainWindow {
                         );
                     }
                     CredentialResolutionResult::KdbxLocked {
+                        profile,
                         kdbx_path,
                         connection_id: conn_id,
                     } => {
                         // KDBX database needs unlocking — show on-demand unlock
                         // dialog (#273). On success, store the password in memory
                         // and retry credential resolution for the connection.
-                        let key_file = state_clone
-                            .try_borrow()
-                            .ok()
-                            .and_then(|s| s.settings().secrets.kdbx_key_file.clone());
-                        let yubikey_slot = state_clone
-                            .try_borrow()
-                            .ok()
-                            .and_then(|s| s.settings().secrets.kdbx_yubikey_slot.clone());
+                        let Some((key_file, yubikey_slot)) =
+                            state_clone.try_borrow().ok().and_then(|s| {
+                                let all = &s.settings().secrets;
+                                let secrets =
+                                    all.has_profile(profile).then(|| all.for_profile(profile))?;
+                                Some((
+                                    secrets.kdbx_key_file.clone(),
+                                    secrets.kdbx_yubikey_slot.clone(),
+                                ))
+                            })
+                        else {
+                            return;
+                        };
 
                         {
                             let state_unlock = state_clone.clone();
@@ -663,6 +674,7 @@ impl MainWindow {
                                 &kdbx_path,
                                 key_file.as_deref(),
                                 yubikey_slot.as_deref(),
+                                true,
                                 move |response| {
                                     match response {
                                         crate::dialogs::KdbxUnlockResponse::Unlocked {
@@ -670,11 +682,13 @@ impl MainWindow {
                                         } => {
                                             // Store the verified password in AppState for
                                             // the remainder of the session (never persisted).
-                                            if let Ok(mut state_ref) = state_unlock.try_borrow_mut()
-                                            {
-                                                state_ref.settings_mut().secrets.kdbx_password =
-                                                    Some(password);
+                                            if !state_unlock.try_borrow_mut().is_ok_and(|mut s| {
+                                                s.unlock_kdbx_profile(profile, password)
+                                            }) {
+                                                return;
                                             }
+                                            // Secret global variables the locked
+                                            // database could not answer are asked again.
 
                                             // Retry credential resolution — now kdbx_password
                                             // is available and the lookup will succeed.
@@ -697,7 +711,110 @@ impl MainWindow {
                             );
                         }
                     }
+                    CredentialResolutionResult::BitwardenLocked {
+                        data_dir,
+                        connection_id: conn_id,
+                    } => {
+                        // The vault is locked and its master password is not
+                        // stored: ask for it here, in the context of this
+                        // connection. Cancel and "Enter Password Instead" are
+                        // remembered for the session, so the next connection to
+                        // this account asks for its own password at once.
+                        let (label, connection_name) = state_clone
+                            .try_borrow()
+                            .ok()
+                            .map(|s| {
+                                let secrets = &s.settings().secrets;
+                                let profile = s.get_connection(conn_id).and_then(|c| {
+                                    rustconn_core::secret::password_route(c, &s.list_groups_owned())
+                                        .0
+                                });
+                                let label = profile
+                                    .and_then(|id| {
+                                        secrets.backend_profiles.iter().find(|p| p.id == id)
+                                    })
+                                    .map_or_else(
+                                        || {
+                                            crate::vault_ops::backend_display_name(
+                                                rustconn_core::config::SecretBackendType::Bitwarden,
+                                            )
+                                        },
+                                        |p| p.name.clone(),
+                                    );
+                                let name = s
+                                    .get_connection(conn_id)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_default();
+                                (label, name)
+                            })
+                            .unwrap_or_default();
+
+                        let state_unlock = state_clone.clone();
+                        let notebook_unlock = notebook_clone.clone();
+                        let split_unlock = split_view_clone.clone();
+                        let sidebar_unlock = sidebar_clone.clone();
+                        let monitoring_unlock = monitoring_clone.clone();
+                        let activity_unlock = activity_clone.clone();
+                        let observer_unlock = observer_clone.clone();
+                        let dir_answer = data_dir.clone();
+
+                        crate::dialogs::show_bitwarden_unlock_dialog(
+                            notebook_clone.widget(),
+                            &label,
+                            data_dir,
+                            &crate::dialogs::BitwardenUnlockContext::Connection(connection_name),
+                            move |response| {
+                                use crate::dialogs::BitwardenUnlockResponse as R;
+                                match response {
+                                    R::Unlocked => {
+                                        // Retry: the session is held now, so the
+                                        // lookup goes through.
+                                        Self::start_connection_with_credential_resolution_observed(
+                                            state_unlock.clone(),
+                                            notebook_unlock.clone(),
+                                            split_unlock.clone(),
+                                            sidebar_unlock.clone(),
+                                            monitoring_unlock.clone(),
+                                            conn_id,
+                                            activity_unlock.clone(),
+                                            observer_unlock.clone(),
+                                        );
+                                    }
+                                    R::EnterPasswordInstead => {
+                                        crate::secret_lock::remember_dismissal(
+                                            dir_answer.as_deref(),
+                                        );
+                                        // No credentials: the protocol handler
+                                        // asks for the password itself.
+                                        Self::handle_resolved_credentials(
+                                            state_unlock.clone(),
+                                            notebook_unlock.clone(),
+                                            split_unlock.clone(),
+                                            sidebar_unlock.clone(),
+                                            monitoring_unlock.clone(),
+                                            conn_id,
+                                            protocol_type,
+                                            None,
+                                            None,
+                                            activity_unlock.clone(),
+                                            observer_unlock.clone(),
+                                        );
+                                    }
+                                    R::Cancel => {
+                                        crate::secret_lock::remember_dismissal(
+                                            dir_answer.as_deref(),
+                                        );
+                                        // The connection is not started; clear the
+                                        // row's "connecting" icon.
+                                        sidebar_unlock
+                                            .update_connection_status(&conn_id.to_string(), "");
+                                    }
+                                }
+                            },
+                        );
+                    }
                     CredentialResolutionResult::PortableFileLocked {
+                        profile,
                         file_path,
                         connection_id: conn_id,
                     } => {
@@ -716,6 +833,7 @@ impl MainWindow {
                             crate::dialogs::show_portable_unlock_dialog(
                                 notebook_clone.widget(),
                                 &file_path,
+                                true,
                                 move |response| {
                                     match response {
                                         crate::dialogs::PortableUnlockResponse::Unlocked {
@@ -727,9 +845,10 @@ impl MainWindow {
                                             // manager's backend, which no settings change
                                             // will rebuild (the runtime passphrase is
                                             // excluded from SecretSettings equality).
-                                            if let Ok(mut state_ref) = state_unlock.try_borrow_mut()
-                                            {
-                                                state_ref.unlock_portable_store(passphrase);
+                                            if !state_unlock.try_borrow_mut().is_ok_and(|mut s| {
+                                                s.unlock_portable_profile(profile, passphrase)
+                                            }) {
+                                                return;
                                             }
 
                                             // Retry credential resolution — now portable_passphrase
@@ -800,7 +919,8 @@ impl MainWindow {
             };
             let conn = conn.clone();
             drop(state_ref);
-            let globals = super::protocols::resolve_globals_with_ask(&state, connection_id);
+            // The scan looks for prompts only; no secret is read for it (issue #516).
+            let globals = super::protocols::globals_for_ask_scan(&state, connection_id);
             super::protocols::collect_connection_ask_requests(&conn, &globals)
         };
 
@@ -1065,15 +1185,14 @@ impl MainWindow {
                                     &e.to_string(),
                                 );
                             }
-                            if let Some(root) = notebook_clone.widget().root()
-                                && let Some(window) = root.downcast_ref::<gtk4::Window>()
-                            {
-                                crate::toast::show_retry_toast_on_window(
-                                    window,
-                                    &crate::i18n::i18n("Connection failed. Host unreachable."),
-                                    &connection_id.to_string(),
-                                );
-                            }
+                            // The port check's own text: which port, which host,
+                            // and refused or timed out.
+                            super::session_start::report_connection_failure(
+                                &state_clone,
+                                &notebook_clone,
+                                connection_id,
+                                Some(&e.to_string()),
+                            );
                         }
                     }
                 },
@@ -1301,15 +1420,14 @@ impl MainWindow {
                                     &e.to_string(),
                                 );
                             }
-                            if let Some(root) = notebook_clone.widget().root()
-                                && let Some(window) = root.downcast_ref::<gtk4::Window>()
-                            {
-                                crate::toast::show_retry_toast_on_window(
-                                    window,
-                                    &crate::i18n::i18n("Connection failed. Host unreachable."),
-                                    &connection_id.to_string(),
-                                );
-                            }
+                            // The port check's own text: which port, which host,
+                            // and refused or timed out.
+                            super::session_start::report_connection_failure(
+                                &state_clone,
+                                &notebook_clone,
+                                connection_id,
+                                Some(&e.to_string()),
+                            );
                         }
                     }
                 },

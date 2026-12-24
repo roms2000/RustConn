@@ -210,6 +210,8 @@ impl ImportDialog {
         let name_label = Label::builder()
             .label(name)
             .halign(gtk4::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
             .css_classes(["heading"])
             .build();
         vbox.append(&name_label);
@@ -217,6 +219,8 @@ impl ImportDialog {
         let desc_label = Label::builder()
             .label(description)
             .halign(gtk4::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
             .css_classes(["dim-label"])
             .build();
         vbox.append(&desc_label);
@@ -414,7 +418,7 @@ impl ImportDialog {
                         progress_label_clone
                             .set_text(&i18n_f("Importing from {}…", &[&path.display().to_string()]));
 
-                        let importer = AsbruImporter::new();
+                        let importer = AsbruImporter::new().with_password_import(true);
                         let result = Self::import_or_error(
                             importer.import_from_path(&path),
                             "Asbru-CM",
@@ -1589,6 +1593,7 @@ impl ImportDialog {
         filter.add_pattern("*.rtsz");
         filter.add_pattern("*.rtsx");
         filter.add_pattern("*.mxtsessions");
+        filter.add_pattern("*.reg");
         filter.add_pattern("*.xml");
         filter.add_pattern("*.yaml");
         filter.add_pattern("*.yml");
@@ -1798,7 +1803,7 @@ impl ImportDialog {
             }
             "yaml" | "yml" => {
                 // Try Asbru format first, then Ansible
-                let importer = AsbruImporter::new();
+                let importer = AsbruImporter::new().with_password_import(true);
                 let result = importer.import_from_path(path);
                 if result.is_ok() {
                     Self::import_or_error(result, "Asbru-CM")

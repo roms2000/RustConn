@@ -110,8 +110,13 @@ pub struct ConnectionDialog {
     tags_entry: Entry,
     protocol_dropdown: DropDown,
     protocol_stack: Stack,
+    /// The editor's tabs (Basic, Data, Logging, ...); see `remember_last_tab`
+    view_stack: adw::ViewStack,
     // Password source selection
     password_source_dropdown: DropDown,
+    /// The Password Source row, whose subtitle says whether a password is
+    /// saved (see `check_saved_password`)
+    pw_source_row: adw::ActionRow,
     // Password entry and visibility toggle
     password_entry: adw::PasswordEntryRow,
     password_load_button: Button,
@@ -123,7 +128,11 @@ pub struct ConnectionDialog {
     // Script command entry (for Script password source)
     script_command_entry: Entry,
     // Per-connection KeePass database override (issue #411)
-    kdbx_override_entry: adw::EntryRow,
+    // Credential backend profile for the Vault password
+    secret_backend_picker: crate::dialogs::backend_profiles::BackendPicker,
+    vault_entry_row: crate::dialogs::vault_entry::VaultEntryRow,
+    /// Fills a new connection in from a vault entry (see `wire_vault_import`).
+    vault_import: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
     script_test_button: Button,
     script_row: GtkBox,
     // Group selection
@@ -154,6 +163,8 @@ pub struct ConnectionDialog {
     fallback_jump_hosts: crate::dialogs::widgets::FallbackJumpHostsEditor,
     /// Whether the connection is listed in the Jump Host pickers (issue #465).
     offer_as_jump_host_row: adw::SwitchRow,
+    /// Says a dynamic folder made the connection, so a refresh replaces edits.
+    dynamic_banner: adw::Banner,
     ssh_jump_host_dropdown: DropDown,
     /// Row around `ssh_jump_host_dropdown`, so its subtitle can warn when the
     /// stored `jump_host_id` points at a deleted connection (issue #345).
@@ -263,6 +274,9 @@ pub struct ConnectionDialog {
     vnc_jump_host_dropdown: DropDown,
     vnc_accept_certificate_check: adw::SwitchRow,
     vnc_mptcp_check: adw::SwitchRow,
+    vnc_desktop_size_dropdown: DropDown,
+    vnc_resolution_width_spin: SpinButton,
+    vnc_resolution_height_spin: SpinButton,
     vnc_connections_data: Rc<RefCell<Vec<(Option<Uuid>, String)>>>,
     vnc_viewers_data: Rc<RefCell<Vec<String>>>,
     // SPICE fields
@@ -320,6 +334,7 @@ pub struct ConnectionDialog {
     zt_hoop_grpc_url_entry: adw::EntryRow,
     // Generic fields
     zt_generic_command_entry: adw::EntryRow,
+    zt_generic_keep_shell_row: adw::SwitchRow,
     // Custom args for all providers
     zt_custom_args_entry: Entry,
     // Telnet fields
@@ -360,7 +375,7 @@ pub struct ConnectionDialog {
     web_browser_mode_combo: adw::ComboRow,
     web_javascript_switch: adw::SwitchRow,
     web_user_agent_row: adw::EntryRow,
-    web_tunnel_dropdown: DropDown,
+    web_tunnel_dropdown: adw::ComboRow,
     web_socks_proxy_row: adw::EntryRow,
     web_socks_user_row: adw::EntryRow,
     web_socks_password_var_row: adw::EntryRow,
@@ -502,7 +517,6 @@ pub struct ConnectionDialog {
 }
 
 /// Represents a local variable row in the connection dialog
-#[expect(dead_code, reason = "Fields kept for GTK widget lifecycle")]
 struct LocalVariableRow {
     /// The row widget
     row: ListBoxRow,
@@ -518,8 +532,6 @@ struct LocalVariableRow {
     description_entry: Entry,
     /// Delete button
     delete_button: Button,
-    /// Whether this is an inherited global variable (read-only name)
-    is_inherited: bool,
 }
 
 /// Represents an expect rule row in the connection dialog
@@ -582,7 +594,40 @@ struct CustomPropertyRow {
     delete_button: Button,
 }
 
+thread_local! {
+    /// The tab the user last left the connection editor on, until the program
+    /// ends. Not saved: a new session starts on Basic again.
+    static LAST_EDITOR_TAB: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 impl ConnectionDialog {
+    /// Remembers the tab the user switches to while the editor is on screen.
+    ///
+    /// Only a change made once the dialog is mapped counts, so the tab chosen
+    /// while the dialog is built or filled in is never recorded as the user's.
+    pub(super) fn remember_last_tab(&self) {
+        self.view_stack.connect_visible_child_name_notify(|stack| {
+            if stack.is_mapped()
+                && let Some(name) = stack.visible_child_name()
+            {
+                LAST_EDITOR_TAB.with(|last| *last.borrow_mut() = Some(name.to_string()));
+            }
+        });
+    }
+
+    /// Opens the tab the user was last on, if this editor has it and it is
+    /// shown. For an existing connection only; a new one starts on Basic.
+    pub(super) fn restore_last_tab(&self) {
+        let Some(name) = LAST_EDITOR_TAB.with(|last| last.borrow().clone()) else {
+            return;
+        };
+        if let Some(child) = self.view_stack.child_by_name(&name)
+            && self.view_stack.page(&child).is_visible()
+        {
+            self.view_stack.set_visible_child(&child);
+        }
+    }
+
     /// Runs the dialog and calls the callback with the result
     pub fn run<F: Fn(Option<super::ConnectionDialogResult>) + 'static>(&self, cb: F) {
         // Store callback - the save button handler was connected in the constructor

@@ -22,6 +22,8 @@ rustconn/src/window/startup.rs
 rustconn/src/window/wizard.rs
 rustconn/src/window/macro_dispatch.rs
 rustconn/src/window/protocols.rs
+rustconn/src/window/protocols_ssh.rs
+rustconn/src/window/local_shell.rs
 rustconn/src/window/rdp_vnc.rs
 rustconn/src/window/session_lifecycle.rs
 rustconn/src/window/session_restore.rs
@@ -37,6 +39,7 @@ rustconn/src/window/network_tools/tftp.rs
 rustconn/src/window/script_actions.rs
 rustconn/src/window/clusters.rs
 rustconn/src/window/connection_actions.rs
+rustconn/src/window/connection_details.rs
 rustconn/src/window/credentials.rs
 rustconn/src/window/connection_dialogs.rs
 rustconn/src/window/copy_field_actions.rs
@@ -65,6 +68,7 @@ rustconn/src/window/ui.rs
 rustconn/src/window/workspaces.rs
 rustconn/src/dialogs/mod.rs
 rustconn/src/dialogs/ask_prompt.rs
+rustconn/src/dialogs/backend_profiles.rs
 rustconn/src/dialogs/connection/advanced_tab.rs
 rustconn/src/dialogs/connection/automation_tab.rs
 rustconn/src/dialogs/connection/builders.rs
@@ -94,6 +98,7 @@ rustconn/src/dialogs/connection_wizard/auth_page.rs
 rustconn/src/dialogs/connection_wizard/connection_page.rs
 rustconn/src/dialogs/connection_wizard/mod.rs
 rustconn/src/dialogs/connection_wizard/protocol_page.rs
+rustconn/src/dialogs/connection_wizard/proxmox_page.rs
 rustconn/src/dialogs/settings/mod.rs
 rustconn/src/dialogs/settings/ui_tab.rs
 rustconn/src/dialogs/settings/terminal_tab.rs
@@ -101,6 +106,7 @@ rustconn/src/dialogs/settings/clients_tab.rs
 rustconn/src/dialogs/settings/cloud_sync_tab.rs
 rustconn/src/dialogs/settings/secrets_tab/mod.rs
 rustconn/src/dialogs/settings/secrets_tab/proton_login.rs
+rustconn/src/dialogs/settings/secrets_tab/save_in.rs
 rustconn/src/dialogs/settings/secrets_tab/detection.rs
 rustconn/src/dialogs/settings/ssh_agent_tab.rs
 rustconn/src/dialogs/settings/logging_tab.rs
@@ -109,8 +115,10 @@ rustconn/src/dialogs/settings/keybindings_tab.rs
 rustconn/src/dialogs/settings/network_tab.rs
 rustconn/src/dialogs/export.rs
 rustconn/src/dialogs/import/mod.rs
+rustconn/src/dialogs/install_client.rs
 rustconn/src/dialogs/import/sources.rs
 rustconn/src/dialogs/history.rs
+rustconn/src/dialogs/icon_picker.rs
 rustconn/src/dialogs/key_setup.rs
 rustconn/src/dialogs/kdbx_unlock.rs
 rustconn/src/dialogs/portable_unlock.rs
@@ -132,8 +140,10 @@ rustconn/src/dialogs/script.rs
 rustconn/src/dialogs/script_reference.rs
 rustconn/src/dialogs/variables.rs
 rustconn/src/dialogs/variable_setup.rs
+rustconn/src/dialogs/vault_entry.rs
 rustconn/src/dialogs/widgets.rs
 rustconn/src/dialogs/backend_missing.rs
+rustconn/src/dialogs/bitwarden_unlock.rs
 rustconn/src/dialogs/cluster.rs
 rustconn/src/dialogs/command_palette.rs
 rustconn/src/dialogs/flatpak_components.rs
@@ -159,6 +169,7 @@ rustconn/src/split_view/adapter.rs
 rustconn/src/split_view/bridge.rs
 rustconn/src/terminal/mod.rs
 rustconn/src/terminal/config.rs
+rustconn/src/terminal/failure_tab.rs
 rustconn/src/terminal/link_open.rs
 rustconn/src/terminal/notebook_output.rs
 rustconn/src/terminal/playback.rs
@@ -173,6 +184,7 @@ rustconn/src/terminal/tab_labels.rs
 rustconn/src/terminal/tab_lifecycle.rs
 rustconn/src/terminal/tab_menu.rs
 rustconn/src/terminal/tab_menu_hosted.rs
+rustconn/src/utils.rs
 rustconn/src/validation.rs
 rustconn/src/vault_ops.rs
 rustconn/src/detached_window.rs
@@ -182,6 +194,8 @@ rustconn/src/monitor_mode.rs
 rustconn/src/monitoring.rs
 rustconn/src/embedded.rs
 rustconn/src/embedded_rdp/mod.rs
+rustconn/src/embedded_session_toolbar.rs
+rustconn/src/connecting_overlay.rs
 rustconn/src/embedded_toolbar_overflow.rs
 rustconn/src/embedded_rdp/autotype.rs
 rustconn/src/embedded_rdp/clipboard.rs
@@ -196,5 +210,6 @@ rustconn/src/embedded_trait.rs
 rustconn/src/embedded_vnc/mod.rs
 rustconn/src/embedded_vnc/ui.rs
 rustconn/src/script_runner.rs
+rustconn/src/secret_popover.rs
 rustconn/src/session/vnc.rs
 rustconn/src/window/batch_edit.rs

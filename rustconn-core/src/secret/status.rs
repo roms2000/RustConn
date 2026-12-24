@@ -1457,6 +1457,26 @@ enum ShowFailure {
     Unusable,
 }
 
+/// A KeePassXC config that pins the language to English, written once per
+/// process to the user-private temp directory. `None` when it cannot be
+/// written; the CLI then answers in the system language, as before.
+#[cfg(target_os = "macos")]
+fn english_cli_config() -> Option<&'static Path> {
+    static CONFIG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let path = crate::runtime_dir::secret_file_dir()?.join("rustconn-keepassxc-cli.ini");
+            match std::fs::write(&path, "[GUI]\nLanguage=en_US\n") {
+                Ok(()) => Some(path),
+                Err(e) => {
+                    tracing::warn!(?e, path = %path.display(), "could not write the keepassxc-cli language config");
+                    None
+                }
+            }
+        })
+        .as_deref()
+}
+
 /// Classifies a failed `keepassxc-cli show` from its stderr.
 ///
 /// String matching, because `keepassxc-cli` distinguishes these cases only in
@@ -1740,22 +1760,6 @@ impl KeePassStatus {
         status
     }
 
-    /// Detects status with a configured KDBX path
-    ///
-    /// # Arguments
-    /// * `kdbx_path` - Optional path to the KDBX database file
-    #[must_use]
-    pub fn detect_with_kdbx(kdbx_path: Option<&Path>) -> Self {
-        let mut status = Self::detect();
-
-        if let Some(path) = kdbx_path {
-            status.kdbx_configured = true;
-            status.kdbx_accessible = path.exists() && path.is_file();
-        }
-
-        status
-    }
-
     /// Validates a KDBX file path
     ///
     /// # Arguments
@@ -1931,6 +1935,17 @@ impl KeePassStatus {
                 cmd.env("LC_CTYPE", lc_all);
             }
             cmd.env_remove("LC_ALL");
+        }
+        // Qt on macOS takes the UI language from the system preferences
+        // (`AppleLanguages`) and ignores every locale variable above, so with a
+        // Ukrainian macOS a missing entry still came back translated and was
+        // read as an unusable database. KeePassXC's own language setting does
+        // win over the system one; `KPXC_CONFIG` points the CLI at a config that
+        // sets it, in place of the user's `keepassxc.ini`, which holds nothing
+        // the CLI commands RustConn runs depend on.
+        #[cfg(target_os = "macos")]
+        if let Some(config) = english_cli_config() {
+            cmd.env("KPXC_CONFIG", config);
         }
         cmd
     }
@@ -2777,6 +2792,97 @@ impl KeePassStatus {
         Ok(None)
     }
 
+    /// Every entry of the database outside `RustConn`'s own group, as paths
+    /// (`Servers/db01`), from one `keepassxc-cli ls -R -f` run. Titles only:
+    /// nothing is decrypted beyond what opening the database takes.
+    ///
+    /// # Errors
+    /// When the database cannot be opened or read.
+    pub fn list_kdbx_entry_paths(
+        kdbx_path: &Path,
+        db_password: Option<&SecretString>,
+        key_file: Option<&Path>,
+        yubikey_slot: Option<&str>,
+    ) -> SecretResult<Vec<String>> {
+        Self::validate_kdbx_path(kdbx_path)?;
+        let cli_path = Self::find_keepassxc_cli().ok_or_else(|| {
+            SecretError::KeePassXC("keepassxc-cli not found. Please install KeePassXC.".to_string())
+        })?;
+        let cli = RealKeePassCli::new(&cli_path);
+        let mut args = vec![
+            "ls".to_string(),
+            "-q".to_string(),
+            "-R".to_string(),
+            "-f".to_string(),
+        ];
+        push_unlock_args(&mut args, db_password.is_some(), key_file, yubikey_slot);
+        args.push(kdbx_path.display().to_string());
+        let invocation = Invocation::new(
+            "ls -R (entry list)",
+            args,
+            InvocationKind::Read,
+            yubikey_slot.is_some(),
+        );
+        let output = cli.run(&invocation, db_password, None)?;
+        if !output.status.success() {
+            return Err(list_failure_error(&String::from_utf8_lossy(&output.stderr)));
+        }
+        Ok(kdbx_listing_entries(&String::from_utf8_lossy(
+            &output.stdout,
+        )))
+    }
+
+    /// The `UserName` and `URL` of the entry at `entry_path`, from one
+    /// `keepassxc-cli show` run that asks for those two attributes only.
+    /// `None` when there is no such entry.
+    ///
+    /// # Errors
+    /// When the database cannot be opened or read.
+    pub fn kdbx_entry_username_url(
+        kdbx_path: &Path,
+        db_password: Option<&SecretString>,
+        key_file: Option<&Path>,
+        entry_path: &str,
+        yubikey_slot: Option<&str>,
+    ) -> SecretResult<Option<(Option<String>, Option<String>)>> {
+        Self::validate_kdbx_path(kdbx_path)?;
+        let cli_path = Self::find_keepassxc_cli().ok_or_else(|| {
+            SecretError::KeePassXC("keepassxc-cli not found. Please install KeePassXC.".to_string())
+        })?;
+        let cli = RealKeePassCli::new(&cli_path);
+        let mut args = vec![
+            "show".to_string(),
+            "-q".to_string(),
+            "-a".to_string(),
+            "UserName".to_string(),
+            "-a".to_string(),
+            "URL".to_string(),
+        ];
+        push_unlock_args(&mut args, db_password.is_some(), key_file, yubikey_slot);
+        args.push(kdbx_path.display().to_string());
+        args.push(entry_path.to_string());
+        let invocation = Invocation::new(
+            "show (entry details)",
+            args,
+            InvocationKind::Read,
+            yubikey_slot.is_some(),
+        );
+        let output = cli.run(&invocation, db_password, None)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return match classify_show_failure(&stderr) {
+                ShowFailure::EntryMissing => Ok(None),
+                _ => Err(list_failure_error(&stderr)),
+            };
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines().map(str::trim);
+        let field = |v: Option<&str>| v.filter(|v| !v.is_empty()).map(str::to_owned);
+        let username = field(lines.next());
+        let url = field(lines.next());
+        Ok(Some((username, url)))
+    }
+
     /// Retrieves a password from KDBX database at an exact path (no fallbacks).
     ///
     /// Unlike [`Self::get_password_from_kdbx_with_key`] which tries multiple path
@@ -3320,26 +3426,6 @@ impl KeePassStatus {
         }
     }
 
-    /// Verifies a KDBX database password using `keepassxc-cli`
-    ///
-    /// # Arguments
-    /// * `kdbx_path` - Path to the KDBX database file
-    /// * `password` - Password to verify
-    ///
-    /// # Returns
-    /// * `Ok(())` if the password is correct
-    /// * `Err(String)` with error description if verification fails
-    ///
-    /// # Errors
-    /// Returns an error if:
-    /// - `keepassxc-cli` is not installed
-    /// - The KDBX file path is invalid
-    /// - The password is incorrect
-    /// - The database cannot be opened
-    pub fn verify_kdbx_password(kdbx_path: &Path, password: &SecretString) -> SecretResult<()> {
-        Self::verify_kdbx_credentials(kdbx_path, Some(password), None, None)
-    }
-
     /// Verifies KDBX database credentials (password and/or key file) using `keepassxc-cli`
     ///
     /// # Arguments
@@ -3484,9 +3570,28 @@ pub fn parse_keepassxc_version(output: &str) -> Option<String> {
     None
 }
 
+/// The entry paths in `keepassxc-cli ls -R -f` output: group lines end in
+/// `/`, and `RustConn`'s own group and the recycle bin are left out.
+fn kdbx_listing_entries(listing: &str) -> Vec<String> {
+    let own = format!("{}/", super::hierarchy::KEEPASS_ROOT_GROUP);
+    listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.ends_with('/'))
+        .filter(|line| !line.starts_with(&own) && !line.starts_with("Recycle Bin/"))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_keeps_entries_outside_rustconn_and_the_bin() {
+        let listing = "Servers/\nServers/db01\nRustConn/\nRustConn/abc\nweb\nRecycle Bin/old\n\n";
+        assert_eq!(kdbx_listing_entries(listing), ["Servers/db01", "web"]);
+    }
 
     #[test]
     fn push_unlock_args_password_only_adds_nothing() {
@@ -4021,5 +4126,12 @@ mod tests {
             matches!(lookup("PATH"), Some(Some(_))),
             "the extended PATH must still be injected"
         );
+        // macOS Qt ignores the variables above; only KeePassXC's own language
+        // setting reaches it.
+        if cfg!(target_os = "macos") {
+            let config = lookup("KPXC_CONFIG").flatten().expect("KPXC_CONFIG");
+            let text = std::fs::read_to_string(config).expect("config is written");
+            assert!(text.contains("Language=en_US"), "{text}");
+        }
     }
 }

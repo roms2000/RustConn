@@ -5,7 +5,6 @@ bitflags
 block-buffer
 cipher
 const-oid
-core-foundation
 cpufeatures
 crypto-common
 der
@@ -26,8 +25,6 @@ rand
 rand_chacha
 rand_core
 reqwest
-roxmltree
-safe_arch
 sha1
 sha2
 spki
@@ -37,6 +34,10 @@ system-deps
 thiserror
 thiserror-impl
 wide
+windows-link
+windows-registry
+windows-result
+windows-strings
 windows-sys
 zbus
 zbus_macros

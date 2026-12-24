@@ -59,6 +59,7 @@ pub mod cli_download;
 pub mod cluster;
 pub mod config;
 pub mod connection;
+pub mod connection_link;
 pub mod crash_report;
 pub mod dialog_utils;
 pub mod display_geometry;
@@ -81,9 +82,11 @@ pub mod oui;
 mod oui_data;
 pub mod password_generator;
 pub mod performance;
+pub mod placeholders;
 pub mod proc;
 pub mod progress;
 pub mod protocol;
+pub mod proxmox;
 pub mod remote_editor;
 pub mod remote_script;
 pub mod runtime_dir;
@@ -101,11 +104,13 @@ pub mod socks_relay;
 pub mod split;
 pub mod ssh_agent;
 pub mod ssh_askpass;
+pub mod ssh_host_key;
 pub mod ssh_key_setup;
 pub mod ssh_tunnel;
 pub mod stale_secrets;
 pub mod startup_gate;
 pub mod sync;
+pub mod tab_title;
 pub mod template;
 pub mod terminal_themes;
 pub mod testing;
@@ -149,9 +154,10 @@ pub use busy::{BusyGuard, BusyStack};
 pub use cli_download::{
     ChecksumPolicy, CliDownloadError, CliDownloadResult, ComponentCategory,
     DOWNLOADABLE_COMPONENTS, DownloadCancellation, DownloadProgress, DownloadableComponent,
-    InstallMethod, PYWINRM_COMPONENT, get_arch, get_available_components, get_cli_install_dir,
-    get_component, get_components_by_category, get_installation_status, get_pinned_versions,
-    get_user_friendly_error, install_component, uninstall_component,
+    InstallMethod, NativeArch, NativeBuild, NativeOs, PYWINRM_COMPONENT, can_install_here,
+    get_arch, get_available_components, get_cli_install_dir, get_component,
+    get_components_by_category, get_installation_status, get_pinned_versions,
+    get_user_friendly_error, install_component, is_managed_path, uninstall_component,
 };
 pub use cluster::{Cluster, ClusterError, ClusterManager, ClusterResult};
 pub use config::{
@@ -291,7 +297,7 @@ pub use secret::LibSecretBackend;
 pub use secret::{
     CACHE_TTL_SECONDS, CancellationToken, CredentialResolver, CredentialStatus,
     CredentialVerificationManager, DialogPreFillData, GroupCreationResult, KEEPASS_ROOT_GROUP,
-    KdbxExporter, KeePassHierarchy, KeePassStatus, PassBackend, SecretBackend, SecretManager,
+    KeePassHierarchy, KeePassStatus, PassBackend, SecretBackend, SecretManager,
     VerifiedCredentials, parse_keepassxc_version,
 };
 pub use session::{LogConfig, LogContext, LogError, LogResult, SessionLogger, SessionType};
@@ -329,8 +335,9 @@ pub use sync::{
     load_inventory, parse_inventory_json, parse_inventory_yaml, sync_inventory, sync_tag,
 };
 pub use template::{
-    PREDEFINED_TEMPLATES, PredefinedTemplate, TemplateCategory, TemplateManager,
-    all_predefined_templates, find_predefined_template, templates_by_category,
+    GENERIC_TEMPLATE_ICON, PREDEFINED_TEMPLATES, PredefinedTemplate, TemplateCategory,
+    TemplateManager, all_predefined_templates, find_predefined_template, symbolic_icon_for_glyph,
+    templates_by_category,
 };
 pub use testing::{
     ConnectionTester, DEFAULT_CONCURRENCY, DEFAULT_TEST_TIMEOUT_SECS, TestError, TestResult,

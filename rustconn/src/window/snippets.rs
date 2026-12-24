@@ -164,7 +164,9 @@ fn resolve_snippet_variables(
     let variables = rustconn_core::snippet::SnippetManager::extract_variables(&snippet.command);
 
     let state_ref = state.borrow();
-    let global_variables = crate::state::resolve_global_variables(state_ref.settings());
+    // Only the secrets the snippet's own text references are read (issue #516).
+    let global_variables =
+        super::protocols::globals_for_texts(&state_ref, [snippet.command.as_str()], &[]);
     drop(state_ref);
 
     let mut var_manager = VariableManager::new();
@@ -664,6 +666,14 @@ pub fn show_snippet_picker(
     search_entry.connect_search_changed(move |entry| {
         let query = entry.text().to_string();
         populate_snippets_list(&state_clone, &list_clone, &query);
+    });
+
+    // The search entry has focus on open and GtkSearchEntry binds Escape to
+    // `stop-search`, which consumes the key before adw::Dialog's own
+    // close-on-Escape sees it (#537). Close the dialog from that signal.
+    let dialog_for_esc = picker_dialog.clone();
+    search_entry.connect_stop_search(move |_| {
+        dialog_for_esc.close();
     });
 
     // Connect row activation (double-click or Enter)

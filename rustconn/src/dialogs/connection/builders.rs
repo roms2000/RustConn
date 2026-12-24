@@ -28,8 +28,8 @@ use rustconn_core::models::{
     OciBastionConfig, PasswordSource, ProtocolConfig, RdpAudioMode, RdpClientMode,
     RdpClipboardDirection, RdpConfig, RdpDisplayMode, RdpPerformanceMode, Resolution,
     ScaleOverride, SharedFolder, SpiceConfig, SpiceImageCompression, SshAuthMethod, SshConfig,
-    SshKeySource, TailscaleSshConfig, TeleportConfig, VncClientMode, VncConfig, VncPerformanceMode,
-    ZeroTrustConfig, ZeroTrustProvider, ZeroTrustProviderConfig,
+    SshKeySource, TailscaleSshConfig, TeleportConfig, VncClientMode, VncConfig, VncDesktopSize,
+    VncPerformanceMode, ZeroTrustConfig, ZeroTrustProvider, ZeroTrustProviderConfig,
 };
 use rustconn_core::session::LogConfig;
 use rustconn_core::variables::Variable;
@@ -179,6 +179,9 @@ pub(super) struct ConnectionDialogData<'a> {
     pub vnc_jump_host_dropdown: &'a DropDown,
     pub vnc_accept_certificate_check: &'a adw::SwitchRow,
     pub vnc_mptcp_check: &'a adw::SwitchRow,
+    pub vnc_desktop_size_dropdown: &'a DropDown,
+    pub vnc_resolution_width_spin: &'a SpinButton,
+    pub vnc_resolution_height_spin: &'a SpinButton,
     pub vnc_connections_data: &'a Rc<RefCell<Vec<(Option<Uuid>, String)>>>,
     pub vnc_viewers_data: &'a Rc<RefCell<Vec<String>>>,
     pub spice_tls_check: &'a adw::SwitchRow,
@@ -222,6 +225,7 @@ pub(super) struct ConnectionDialogData<'a> {
     pub zt_hoop_gateway_url_entry: &'a adw::EntryRow,
     pub zt_hoop_grpc_url_entry: &'a adw::EntryRow,
     pub zt_generic_command_entry: &'a adw::EntryRow,
+    pub zt_generic_keep_shell_row: &'a adw::SwitchRow,
     pub zt_custom_args_entry: &'a Entry,
     // Telnet fields
     pub telnet_custom_args_entry: &'a Entry,
@@ -262,7 +266,7 @@ pub(super) struct ConnectionDialogData<'a> {
     pub web_javascript_switch: &'a adw::SwitchRow,
     pub web_user_agent_row: &'a adw::EntryRow,
     pub web_floating_toolbar_switch: &'a adw::SwitchRow,
-    pub web_tunnel_dropdown: &'a gtk4::DropDown,
+    pub web_tunnel_dropdown: &'a adw::ComboRow,
     pub web_socks_proxy_row: &'a adw::EntryRow,
     pub web_socks_user_row: &'a adw::EntryRow,
     pub web_socks_password_var_row: &'a adw::EntryRow,
@@ -318,8 +322,10 @@ pub(super) struct ConnectionDialogData<'a> {
     pub connections_data: &'a Rc<RefCell<Vec<(Option<Uuid>, String)>>>,
     // Script credential fields
     pub script_command_entry: &'a Entry,
-    // Per-connection KeePass database override (issue #411)
-    pub kdbx_override_entry: &'a adw::EntryRow,
+    // Credential backend profile for the Vault password
+    pub secret_backend_picker: &'a crate::dialogs::backend_profiles::BackendPicker,
+    // A vault entry chosen instead of RustConn's own
+    pub vault_entry_row: &'a crate::dialogs::vault_entry::VaultEntryRow,
     // Remote monitoring override field: Use global setting / Enabled / Disabled
     pub monitoring_combo: &'a adw::ComboRow,
     /// `MonitoringConfig` the dialog was populated from — carries the interval
@@ -697,16 +703,30 @@ impl ConnectionDialogData<'_> {
             _ => PasswordSource::Prompt, // 0 and any other value default to Prompt
         };
 
-        // Per-connection KeePass database override (issue #411). Only kept for
-        // the Vault source, where the row is visible: a stale path left in the
-        // hidden entry after switching to Prompt/Variable must not be saved.
-        // Empty means inherit from the group chain, then the global database.
+        // Per-connection KeePass database override (issue #411), chosen with
+        // the backend choice. Only kept for the Vault source, where the choice
+        // is shown: a path left over after switching to Prompt/Variable must
+        // not be saved. None means inherit from the group chain, then the
+        // global database.
         conn.kdbx_path_override = if self.password_source_dropdown.selected() == 1 {
-            let text = self.kdbx_override_entry.text();
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+            self.secret_backend_picker.database()
         } else {
             None
+        };
+
+        // Credential backend profile: like the database override, only for the
+        // Vault source, where the rows are shown. A choice switched off is kept.
+        (conn.secret_backend, conn.secret_backend_off) =
+            if self.password_source_dropdown.selected() == 1 {
+                self.secret_backend_picker.choice()
+            } else {
+                (None, false)
+            };
+        (conn.vault_entry, conn.vault_entry_off) = if self.password_source_dropdown.selected() == 1
+        {
+            self.vault_entry_row.choice()
+        } else {
+            (None, false)
         };
 
         // Network mode — Inherit(0) / Direct(1). Set for every protocol, not
@@ -1283,6 +1303,7 @@ impl ConnectionDialogData<'_> {
             ZeroTrustProvider::Generic => {
                 ZeroTrustProviderConfig::Generic(GenericZeroTrustConfig {
                     command_template: self.zt_generic_command_entry.text().trim().to_string(),
+                    keep_shell_open: self.zt_generic_keep_shell_row.is_active(),
                 })
             }
         };
@@ -1957,6 +1978,7 @@ impl ConnectionDialogData<'_> {
 
         let custom_args = Self::parse_args(&self.vnc_custom_args_entry.text());
 
+        let desktop_size = VncDesktopSize::from_index(self.vnc_desktop_size_dropdown.selected());
         VncConfig {
             client_mode,
             performance_mode,
@@ -1989,6 +2011,17 @@ impl ConnectionDialogData<'_> {
             },
             accept_certificate: self.vnc_accept_certificate_check.is_active(),
             mptcp: self.vnc_mptcp_check.is_active(),
+            desktop_size,
+            // Only a fixed size keeps its resolution: the stored 1920x1080
+            // spin default must not ride along in every profile (the RDP rule).
+            resolution: desktop_size.uses_stored_resolution().then(|| {
+                Resolution::new(
+                    self.vnc_resolution_width_spin.value_as_int().unsigned_abs(),
+                    self.vnc_resolution_height_spin
+                        .value_as_int()
+                        .unsigned_abs(),
+                )
+            }),
         }
     }
 

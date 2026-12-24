@@ -107,7 +107,11 @@ impl AppState {
 
         let vault_conns: Vec<Connection> = connections
             .iter()
-            .filter(|c| c.password_source == PasswordSource::Vault)
+            .filter(|c| {
+                c.password_source == PasswordSource::Vault
+                    || !rustconn_core::connection::spa_vault::VaultFlags::of(c.spa_config.as_ref())
+                        .is_empty()
+            })
             .cloned()
             .collect();
         let vault_groups: Vec<ConnectionGroup> = groups
@@ -658,6 +662,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 let settings = self.settings.clone();
+                let live = self.connection_manager.list_connections_owned();
                 let protocol_str = old_conn
                     .protocol_config
                     .protocol_type()
@@ -673,6 +678,7 @@ impl AppState {
                             &old_conn,
                             &new_conn,
                             &protocol_str,
+                            &live,
                         )
                     },
                     |result| {

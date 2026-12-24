@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rustconn_core::models::{Connection, SshAuthMethod};
+use rustconn_core::models::{Connection, ConnectionGroup, SshAuthMethod};
 
 use crate::cli::OutputFormat;
 use crate::error::CliError;
@@ -21,6 +21,7 @@ pub(super) fn cmd_list(
     format: OutputFormat,
     protocol: Option<&str>,
     group: Option<&str>,
+    recursive: bool,
     tag: Option<&str>,
 ) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
@@ -33,14 +34,37 @@ pub(super) fn cmd_list(
         .load_groups()
         .map_err(|e| CliError::Config(format!("Failed to load groups: {e}")))?;
 
-    // Find group ID if group filter is specified
-    let group_id: Option<uuid::Uuid> = group
+    let filtered = filter_connections(&connections, &groups, protocol, group, recursive, tag)?;
+
+    match format {
+        OutputFormat::Table => print_table(&filtered),
+        OutputFormat::Json => print_json(&filtered)?,
+        OutputFormat::Csv => print_csv(&filtered),
+    }
+
+    Ok(())
+}
+
+/// The connections `list` shows: those of `protocol`, of the group named
+/// `group` (with `recursive` its sub-groups too) and carrying `tag`, each
+/// filter left out when it is `None`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Group`] when no group is called `group`.
+pub(super) fn filter_connections<'a>(
+    connections: &'a [Connection],
+    groups: &[ConnectionGroup],
+    protocol: Option<&str>,
+    group: Option<&str>,
+    recursive: bool,
+    tag: Option<&str>,
+) -> Result<Vec<&'a Connection>, CliError> {
+    // The groups the filter selects, if a group filter is specified
+    let group_ids: Option<Vec<uuid::Uuid>> = group
         .map(|group_filter| {
-            let group_lower = group_filter.to_lowercase();
-            groups
-                .iter()
-                .find(|g| g.name.to_lowercase() == group_lower)
-                .map(|g| g.id)
+            find_group_id(groups, group_filter)
+                .map(|id| selected_group_ids(id, groups, recursive))
                 .ok_or_else(|| CliError::Group(format!("Group not found: {group_filter}")))
         })
         .transpose()?;
@@ -57,8 +81,8 @@ pub(super) fn cmd_list(
             }
 
             // Filter by group
-            if let Some(gid) = group_id
-                && c.group_id != Some(gid)
+            if let Some(ids) = &group_ids
+                && !c.group_id.is_some_and(|gid| ids.contains(&gid))
             {
                 return false;
             }
@@ -74,14 +98,33 @@ pub(super) fn cmd_list(
             true
         })
         .collect();
+    Ok(filtered)
+}
 
-    match format {
-        OutputFormat::Table => print_table(&filtered),
-        OutputFormat::Json => print_json(&filtered)?,
-        OutputFormat::Csv => print_csv(&filtered),
+/// The group `--group NAME` selects: the first whose name matches
+/// case-insensitively. Its connections are those whose `group_id` is this id,
+/// and with `--recursive` those of its sub-groups too (see
+/// [`selected_group_ids`]). `test --group` selects the same way.
+pub(super) fn find_group_id(groups: &[ConnectionGroup], name: &str) -> Option<uuid::Uuid> {
+    let group_lower = name.to_lowercase();
+    groups
+        .iter()
+        .find(|g| g.name.to_lowercase() == group_lower)
+        .map(|g| g.id)
+}
+
+/// The groups whose connections `--group` selects: `id` alone, or with
+/// `recursive` `id` and every group below it, the tree "Connect All" opens.
+pub(super) fn selected_group_ids(
+    id: uuid::Uuid,
+    groups: &[ConnectionGroup],
+    recursive: bool,
+) -> Vec<uuid::Uuid> {
+    if recursive {
+        rustconn_core::collect_descendant_group_ids(id, groups)
+    } else {
+        vec![id]
     }
-
-    Ok(())
 }
 
 /// Print connections as a formatted table
@@ -265,5 +308,63 @@ impl From<&Connection> for ConnectionOutput {
             device,
             baud_rate,
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use rustconn_core::models::Connection;
+
+    use super::format_json;
+
+    /// The documented `list --format json` schema (docs/CLI_REFERENCE.md,
+    /// "JSON schema"): an array of objects with `id`, `name`, `host`, `port`
+    /// and `protocol` always, and the optional keys only when they have a value.
+    #[test]
+    fn list_json_has_the_documented_keys() {
+        let mut conn = Connection::new_ssh("web1".into(), "192.0.2.5".into(), 22);
+        let bare = format_json(&[&conn]).expect("json");
+        let bare: serde_json::Value = serde_json::from_str(&bare).expect("valid JSON");
+        let object = bare[0].as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["auth_method", "host", "id", "name", "port", "protocol"]
+        );
+        assert_eq!(object["port"], 22);
+        assert_eq!(object["protocol"], "ssh");
+
+        conn.username = Some("deploy".into());
+        conn.tags = vec!["a".into()];
+        conn.description = Some("d".into());
+        let full = format_json(&[&conn]).expect("json");
+        let full: serde_json::Value = serde_json::from_str(&full).expect("valid JSON");
+        let mut keys: Vec<&str> = full[0]
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "auth_method",
+                "description",
+                "host",
+                "id",
+                "name",
+                "port",
+                "protocol",
+                "tags",
+                "username"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_list_is_an_empty_array() {
+        assert_eq!(format_json(&[]).expect("json"), "[]");
     }
 }

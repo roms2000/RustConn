@@ -312,6 +312,9 @@ pub fn duplicate_selected_connection(
                                     error = %e,
                                     "Failed to copy vault credential on duplicate"
                                 );
+                                crate::toast::show_warning_toast_on_active_window(&i18n(
+                                    "The saved password was not copied to the duplicate",
+                                ));
                             }
                         },
                     );
@@ -466,8 +469,14 @@ pub fn duplicate_selected_group(
                     .collect::<Vec<_>>()
             },
             |errors| {
-                for error in errors {
+                for error in &errors {
                     tracing::warn!(%error, "Failed to copy vault credential on group duplicate");
+                }
+                if !errors.is_empty() {
+                    crate::toast::show_warning_toast_on_active_window(&i18n_f(
+                        "The saved password was not copied to {} of the new connections",
+                        &[&errors.len().to_string()],
+                    ));
                 }
             },
         );
@@ -909,53 +918,60 @@ pub fn copy_selected_connection(
 
 /// Pastes a connection from the internal clipboard
 pub fn paste_connection(window: &gtk4::Window, state: &SharedAppState, sidebar: &SharedSidebar) {
-    // Check if clipboard has content
-    let has_content = state
-        .try_borrow()
-        .map(|s| s.has_clipboard_content())
-        .unwrap_or(false);
-
-    if !has_content {
+    let snapshot = state.borrow();
+    let Some((original, pasted)) = snapshot
+        .clipboard_original_connection()
+        .zip(snapshot.planned_paste())
+    else {
         crate::toast::show_toast_on_window(
             window,
             &i18n("Nothing to paste - copy a connection first"),
             crate::toast::ToastType::Warning,
         );
         return;
-    }
-
-    if let Ok(mut state_mut) = state.try_borrow_mut() {
-        let original = state_mut.clipboard_original_connection();
-        match state_mut.paste_connection() {
-            Ok(new_id) => {
-                let pasted = state_mut.get_connection(new_id).cloned();
-                drop(state_mut);
-                if let Some((from, to)) = original.zip(pasted) {
-                    crate::vault_ops::schedule_spa_key_copy(state, vec![(from, to)]);
+    };
+    let settings = snapshot.settings().clone();
+    let groups = snapshot.list_groups_owned();
+    drop(snapshot);
+    let state = state.clone();
+    let sidebar = sidebar.clone();
+    let window = window.clone();
+    crate::utils::spawn_blocking_with_callback(
+        move || {
+            if original.password_source == rustconn_core::models::PasswordSource::Vault {
+                crate::vault_ops::copy_vault_credential(&settings, &groups, &original, &pasted)?;
+            }
+            Ok((original, pasted))
+        },
+        move |result: Result<_, String>| {
+            let (from, to) = match result {
+                Ok(pair) => pair,
+                Err(message) => {
+                    alert::show_error(&window, &i18n("Failed to paste connection"), &message);
+                    return;
                 }
-                // Defer sidebar reload to prevent UI freeze
-                let state = state.clone();
-                let sidebar = sidebar.clone();
-                let window = window.clone();
-                glib::idle_add_local_once(move || {
-                    MainWindow::reload_sidebar_preserving_state(&state, &sidebar);
-                    crate::toast::show_toast_on_window(
-                        &window,
-                        &i18n("Connection pasted"),
-                        crate::toast::ToastType::Success,
-                    );
-                });
-            }
-            Err(e) => {
-                tracing::error!("Failed to paste connection: {e}");
-                crate::toast::show_toast_on_window(
-                    window,
+            };
+            if let Err(error) = state
+                .borrow_mut()
+                .connection_manager()
+                .create_connection_from(to.clone())
+            {
+                alert::show_error(
+                    &window,
                     &i18n("Failed to paste connection"),
-                    crate::toast::ToastType::Error,
+                    &error.to_string(),
                 );
+                return;
             }
-        }
-    }
+            crate::vault_ops::schedule_spa_key_copy(&state, vec![(from, to)]);
+            MainWindow::reload_sidebar_preserving_state(&state, &sidebar);
+            crate::toast::show_toast_on_window(
+                &window,
+                &i18n("Connection pasted"),
+                crate::toast::ToastType::Success,
+            );
+        },
+    );
 }
 
 /// Builds a list of items to delete with their display names
@@ -1154,7 +1170,7 @@ pub fn show_move_selected_to_group_dialog(
         alert::show_alert(
             window,
             &i18n("No Selection"),
-            &i18n("Please select one or more items to move."),
+            &i18n("Select one or more items to move."),
         );
         return;
     }
@@ -1182,18 +1198,10 @@ pub fn show_move_selected_to_group_dialog(
     }
 
     // Create dialog
-    let move_window = adw::Window::builder()
+    let move_window = adw::Dialog::builder()
         .title(i18n("Move"))
-        .transient_for(window)
-        .modal(true)
-        .default_width(450)
+        .content_width(450)
         .build();
-
-    // A separate top-level does not inherit the main window's CSS classes, so
-    // the macOS overrides have to be tagged here too or this dialog keeps the
-    // unscaled Adwaita font while the rest of the app is scaled up.
-    #[cfg(target_os = "macos")]
-    move_window.add_css_class("macos");
 
     let header = adw::HeaderBar::new();
     let cancel_btn = gtk4::Button::builder().label(i18n("Cancel")).build();
@@ -1302,11 +1310,10 @@ pub fn show_move_selected_to_group_dialog(
 
     content.append(&group_dropdown);
 
-    // Use ToolbarView for proper adw::Window layout
     let toolbar_view = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header);
     toolbar_view.set_content(Some(&content));
-    move_window.set_content(Some(&toolbar_view));
+    move_window.set_child(Some(&toolbar_view));
 
     // Connect cancel
     let window_clone = move_window.clone();
@@ -1386,7 +1393,7 @@ pub fn show_move_selected_to_group_dialog(
         });
     });
 
-    move_window.present();
+    move_window.present(Some(window));
 }
 
 /// Checks if a group is a descendant of another group
@@ -1396,9 +1403,15 @@ fn is_descendant_of_group(
     potential_ancestor: Uuid,
 ) -> bool {
     let mut current_id = state.get_group(group_id).and_then(|g| g.parent_id);
+    // A cycle of parents, which the sidebar shows (see `tree_order`), ends the
+    // walk instead of looping on the GTK thread.
+    let mut seen = std::collections::HashSet::new();
     while let Some(parent_id) = current_id {
         if parent_id == potential_ancestor {
             return true;
+        }
+        if !seen.insert(parent_id) {
+            return false;
         }
         current_id = state.get_group(parent_id).and_then(|g| g.parent_id);
     }

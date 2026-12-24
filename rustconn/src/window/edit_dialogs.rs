@@ -135,9 +135,15 @@ pub fn edit_connection_by_id(
     {
         let state_ref = state.borrow();
         if let Some(group_id) = conn.group_id {
-            // Walk up to root group to check sync_mode
+            // Walk up to root group to check sync_mode. A cycle of parents,
+            // which the sidebar shows (see `tree_order`), has no root and ends
+            // the walk at the first group seen twice.
+            let mut seen = std::collections::HashSet::new();
             let mut current_id = Some(group_id);
             while let Some(gid) = current_id {
+                if !seen.insert(gid) {
+                    break;
+                }
                 if let Some(group) = state_ref.get_group(gid) {
                     if group.parent_id.is_none() {
                         // Root group found — check sync_mode
@@ -177,9 +183,10 @@ pub fn edit_connection_by_id(
             settings.secrets.kdbx_path.clone(),
             settings.secrets.kdbx_password.as_ref(),
             settings.secrets.kdbx_key_file.clone(),
-            groups,
+            groups.clone(),
             settings.secrets.clone(),
         );
+        dialog.check_saved_password(&settings.secrets, &groups);
     }
 
     let state_clone = state.clone();
@@ -195,17 +202,77 @@ pub fn edit_connection_by_id(
             let updated_conn = dialog_result.connection;
             let password = dialog_result.password;
 
-            if let Ok(mut state_mut) = state_clone.try_borrow_mut() {
-                // Clone values needed for password saving
-                let conn_name = updated_conn.name.clone();
-                let conn_host = updated_conn.host.clone();
-                let conn_username = updated_conn.username.clone();
+            let groups = state_clone.borrow().list_groups_owned();
+            let cross_profile = updated_conn.password_source == PasswordSource::Vault
+                && old_conn.chosen_vault_entry().is_none()
+                && updated_conn.chosen_vault_entry().is_none()
+                && rustconn_core::secret::resolve_secret_backend(&old_conn, &groups)
+                    != rustconn_core::secret::resolve_secret_backend(&updated_conn, &groups);
+            let transfer = cross_profile.then(|| {
+                (
+                    state_clone.borrow().settings().clone(),
+                    old_conn.clone(),
+                    updated_conn.clone(),
+                    password.clone(),
+                )
+            });
+            let state_clone = state_clone.clone();
+            let old_conn = old_conn.clone();
+            let window_clone = window_clone.clone();
+            let sidebar_clone = sidebar_clone.clone();
+            let notebook = notebook.clone();
+            let commit = move |result: Result<Option<crate::vault_ops::PasswordCopy>, String>| {
+                let receipt = match result {
+                    Ok(receipt) => receipt,
+                    Err(message) => {
+                        alert::show_error(&window_clone, &i18n("Passwords Not Moved"), &message);
+                        return;
+                    }
+                };
+                let report_retained =
+                    |message: &str, copy: Option<&crate::vault_ops::PasswordCopy>| {
+                        let detail = copy.map_or_else(
+                            || message.to_owned(),
+                            |r| format!("{message}\n\n{}", r.retained_message()),
+                        );
+                        alert::show_error(
+                            &window_clone,
+                            &i18n("Error Updating Connection"),
+                            &detail,
+                        );
+                    };
+                let Ok(mut state_mut) = state_clone.try_borrow_mut() else {
+                    report_retained(&i18n("Error Updating Connection"), receipt.as_ref());
+                    return;
+                };
+                // Only a change to where the password lives voids the copy:
+                // a connect stamping `last_connected` meanwhile does not.
+                let groups_now = state_mut.list_groups_owned();
+                if cross_profile
+                    && !state_mut.get_connection(id).is_some_and(|current| {
+                        crate::vault_ops::same_password_address(
+                            state_mut.settings(),
+                            &groups_now,
+                            current,
+                            &old_conn,
+                        )
+                    })
+                {
+                    drop(state_mut);
+                    report_retained(&i18n("Passwords Not Moved"), receipt.as_ref());
+                    return;
+                }
                 let password_source = updated_conn.password_source.clone();
-                let protocol = updated_conn.protocol;
                 let new_conn = updated_conn.clone();
 
+                // A route change this edit causes (the connection's own host or
+                // jump host, or a bastion's host) is the user's own: record it
+                // as the known route instead of asking at the next connect
+                // (issue #515).
+                let route_before = state_mut.remembered_route_snapshot();
                 match state_mut.update_connection(id, updated_conn) {
                     Ok(()) => {
+                        state_mut.absorb_local_route_change(&route_before);
                         crate::vault_ops::schedule_spa_key_move(&state_clone);
                         // SPA switched off: its vault entries are no longer used.
                         crate::vault_ops::remove_orphaned_spa_keys(
@@ -214,53 +281,29 @@ pub fn edit_connection_by_id(
                             &new_conn,
                         );
                         // Save password to vault if needed
-                        if password_source == PasswordSource::Vault
+                        if let Some(receipt) = receipt {
+                            let exclusive = receipt.exclusive_after_edit(&state_mut);
+                            crate::utils::spawn_blocking_with_callback(
+                                move || receipt.finish(exclusive),
+                                |warning| {
+                                    if let Some(message) = warning {
+                                        crate::toast::show_warning_toast_on_active_window(&message);
+                                    }
+                                },
+                            );
+                        } else if !cross_profile
+                            && password_source == PasswordSource::Vault
                             && let Some(pwd) = password
                         {
-                            let settings = state_mut.settings().clone();
-                            let groups: Vec<_> = state_mut.list_groups_owned();
-                            let conn_for_path = state_mut.get_connection(id).cloned();
-                            let username = conn_username.unwrap_or_default();
-
-                            crate::state::save_password_to_vault(
-                                &settings,
-                                &groups,
-                                conn_for_path.as_ref(),
-                                &conn_name,
-                                &conn_host,
-                                protocol,
-                                &username,
+                            crate::vault_ops::save_edited_password(
+                                state_mut.settings(),
+                                &state_mut.list_groups_owned(),
+                                &old_conn,
+                                &new_conn,
                                 &pwd,
-                                id,
+                                &state_mut.list_connections_owned(),
                             );
-
-                            // The typed password went to the new key; if the
-                            // edit moved the key, the entry under the previous
-                            // one is now a stale orphan. Safe to run alongside
-                            // the save above precisely because the keys differ.
-                            if crate::state::vault_key_changed_by_edit(
-                                &settings, &groups, &groups, &old_conn, &new_conn,
-                            ) {
-                                let settings = settings.clone();
-                                let groups = groups.clone();
-                                let old_conn = old_conn.clone();
-                                crate::utils::spawn_blocking_with_callback(
-                                    move || {
-                                        crate::state::delete_vault_credential(
-                                            &settings, &groups, &old_conn,
-                                        )
-                                    },
-                                    |result: Result<(), String>| {
-                                        if let Err(e) = result {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "Failed to remove stale vault entry after edit"
-                                            );
-                                        }
-                                    },
-                                );
-                            }
-                        } else if password_source == PasswordSource::Vault {
+                        } else if !cross_profile && password_source == PasswordSource::Vault {
                             // No new password typed, so the existing entry has
                             // to follow the connection. The dialog can change
                             // the name, the group and the protocol in one save,
@@ -270,12 +313,13 @@ pub fn edit_connection_by_id(
                             // so migrating on top of that would be redundant.
                             let settings = state_mut.settings().clone();
                             let groups: Vec<_> = state_mut.list_groups_owned();
+                            let live = state_mut.list_connections_owned();
                             let old_conn = old_conn.clone();
 
                             crate::utils::spawn_blocking_with_callback(
                                 move || {
                                     crate::state::migrate_vault_credential_for_edit(
-                                        &settings, &groups, &groups, &old_conn, &new_conn,
+                                        &settings, &groups, &groups, &old_conn, &new_conn, &live,
                                     )
                                 },
                                 |result: Result<(), String>| {
@@ -306,9 +350,27 @@ pub fn edit_connection_by_id(
                         });
                     }
                     Err(e) => {
-                        alert::show_error(&window_clone, &i18n("Error Updating Connection"), &e);
+                        drop(state_mut);
+                        report_retained(&e, receipt.as_ref());
                     }
                 }
+            };
+            if let Some((settings, old, new, password)) = transfer {
+                crate::utils::spawn_blocking_with_callback(
+                    move || {
+                        crate::vault_ops::copy_connection_password(
+                            &settings,
+                            &groups,
+                            &groups,
+                            &old,
+                            &new,
+                            password.as_ref(),
+                        )
+                    },
+                    commit,
+                );
+            } else {
+                commit(Ok(None));
             }
         }
     });
@@ -465,6 +527,7 @@ pub fn rename_selected_item(
 
                 match state_mut.update_connection(id, updated.clone()) {
                     Ok(()) => {
+                        let live = state_mut.list_connections_owned();
                         drop(state_mut);
 
                         // Open sessions of this connection keep their own copy of
@@ -489,6 +552,7 @@ pub fn rename_selected_item(
                                             &updated_conn,
                                             &old_name,
                                             &protocol_str,
+                                            &live,
                                         )
                                     },
                                     |result: Result<(), String>| {
@@ -556,8 +620,17 @@ pub fn show_quick_connect_dialog(
         sidebar,
         Some(state),
         history,
+        None,
     );
 }
+
+/// The protocols of Quick Connect's protocol dropdown, in its order.
+const QUICK_CONNECT_PROTOCOLS: [rustconn_core::models::ProtocolType; 4] = [
+    rustconn_core::models::ProtocolType::Ssh,
+    rustconn_core::models::ProtocolType::Rdp,
+    rustconn_core::models::ProtocolType::Vnc,
+    rustconn_core::models::ProtocolType::Telnet,
+];
 
 /// Parameters for a quick connect session
 struct QuickConnectParams {
@@ -567,13 +640,25 @@ struct QuickConnectParams {
     password: Option<secrecy::SecretString>,
 }
 
-/// Starts a quick Telnet connection
+/// Starts a quick Telnet connection, returning its session unless the client
+/// is missing and the user was sent to install it.
 fn start_quick_telnet(
     notebook: &SharedNotebook,
     state: Option<&SharedAppState>,
     params: &QuickConnectParams,
     terminal_settings: &rustconn_core::config::TerminalSettings,
-) {
+) -> Option<Uuid> {
+    // A quick connection has no sidebar row or history record. If telnet is
+    // missing, show the same prompt as the saved-connection path before
+    // creating a tab that would only carry the spawn failure. The dialog is
+    // parented to the main window, not the quick-connect dialog, which closes
+    // right after this returns. No dialog means the old spawn failure.
+    if !rustconn_core::which::is_available("telnet")
+        && crate::dialogs::present_missing_client(notebook.widget(), "telnet")
+    {
+        return None;
+    }
+
     let session_id = notebook.create_terminal_tab_with_settings(
         Uuid::nil(),
         &format!("Quick: {}", params.host),
@@ -596,6 +681,7 @@ fn start_quick_telnet(
         rustconn_core::models::BackspaceSends::Automatic,
         rustconn_core::models::DeleteSends::Automatic,
     );
+    Some(session_id)
 }
 
 /// Starts a quick SSH connection
@@ -604,7 +690,7 @@ fn start_quick_ssh(
     state: Option<&SharedAppState>,
     params: &QuickConnectParams,
     terminal_settings: &rustconn_core::config::TerminalSettings,
-) {
+) -> Option<Uuid> {
     let session_id = notebook.create_terminal_tab_with_settings(
         Uuid::nil(),
         &format!("Quick: {}", params.host),
@@ -631,6 +717,7 @@ fn start_quick_ssh(
         None,
         false,
     );
+    Some(session_id)
 }
 
 /// Starts a quick RDP connection
@@ -639,7 +726,7 @@ fn start_quick_rdp(
     split_view: &SharedSplitView,
     sidebar: &SharedSidebar,
     params: &QuickConnectParams,
-) {
+) -> Option<Uuid> {
     let embedded_widget = EmbeddedRdpWidget::new();
 
     let mut embedded_config = EmbeddedRdpConfig::new(&params.host)
@@ -664,6 +751,13 @@ fn start_quick_rdp(
     let sidebar_for_state = sidebar.clone();
     let connection_id = Uuid::nil();
     embedded_widget.connect_state_changed(move |rdp_state| match rdp_state {
+        // The quit ended the session: leave the tab and the sidebar row alone.
+        crate::embedded_rdp::RdpConnectionState::Disconnected
+        | crate::embedded_rdp::RdpConnectionState::Error
+            if crate::shutdown::ignores_session_ends() =>
+        {
+            notebook_for_state.stop_recording(session_id);
+        }
         crate::embedded_rdp::RdpConnectionState::Disconnected => {
             notebook_for_state.stop_recording(session_id);
             notebook_for_state.mark_tab_disconnected(session_id);
@@ -676,7 +770,12 @@ fn start_quick_rdp(
         crate::embedded_rdp::RdpConnectionState::Connected => {
             notebook_for_state.mark_tab_connected(session_id);
         }
-        _ => {}
+        // A quick connection keeps its tab when it fails: mark it, as an
+        // ended one is.
+        crate::embedded_rdp::RdpConnectionState::Error => {
+            notebook_for_state.mark_tab_disconnected(session_id);
+        }
+        crate::embedded_rdp::RdpConnectionState::Connecting => {}
     });
 
     // Connect reconnect callback
@@ -688,9 +787,10 @@ fn start_quick_rdp(
     });
 
     // Start connection
-    if let Err(e) = embedded_widget.connect(&embedded_config) {
+    let connect_failed = embedded_widget.connect(&embedded_config).is_err_and(|e| {
         tracing::error!("RDP connection failed for '{}': {}", params.host, e);
-    }
+        true
+    });
 
     notebook.add_embedded_rdp_tab(
         session_id,
@@ -698,12 +798,17 @@ fn start_quick_rdp(
         &format!("Quick: {}", params.host),
         embedded_widget,
     );
+    if connect_failed {
+        // The tab stays: mark it failed, as every ended session is.
+        notebook.mark_tab_disconnected(session_id);
+    }
 
     // Show notebook for RDP session
     split_view.widget().set_visible(false);
     split_view.widget().set_vexpand(false);
     notebook.widget().set_vexpand(true);
     notebook.show_tab_view_content();
+    Some(session_id)
 }
 
 /// Starts a quick VNC connection
@@ -712,7 +817,7 @@ fn start_quick_vnc(
     split_view: &SharedSplitView,
     sidebar: &SharedSidebar,
     params: &QuickConnectParams,
-) {
+) -> Option<Uuid> {
     let session_id = notebook.create_vnc_session_tab_with_host(
         Uuid::nil(),
         &format!("Quick: {}", params.host),
@@ -728,7 +833,14 @@ fn start_quick_vnc(
         let sidebar_for_state = sidebar.clone();
         let connection_id = Uuid::nil();
         vnc_widget.connect_state_changed(move |vnc_state| {
-            if vnc_state == crate::session::SessionState::Disconnected {
+            // The quit ended the session: leave the tab and the sidebar row alone.
+            if matches!(
+                vnc_state,
+                crate::session::SessionState::Disconnected | crate::session::SessionState::Error(_)
+            ) && crate::shutdown::ignores_session_ends()
+            {
+                notebook_for_state.stop_recording(session_id);
+            } else if vnc_state == crate::session::SessionState::Disconnected {
                 notebook_for_state.stop_recording(session_id);
                 notebook_for_state.mark_tab_disconnected(session_id);
                 sidebar_for_state.decrement_session_count(
@@ -738,6 +850,10 @@ fn start_quick_vnc(
                 );
             } else if vnc_state == crate::session::SessionState::Connected {
                 notebook_for_state.mark_tab_connected(session_id);
+            } else if matches!(vnc_state, crate::session::SessionState::Error(_)) {
+                // A quick connection keeps its tab when it fails: mark it, as
+                // an ended one is.
+                notebook_for_state.mark_tab_disconnected(session_id);
             }
         });
 
@@ -759,8 +875,11 @@ fn start_quick_vnc(
             params.port,
             pw_exposed.as_ref().map(|z| z.as_str()),
             &vnc_config,
+            rustconn_core::vnc_client::VncTransport::Direct,
         ) {
             tracing::error!("Failed to connect VNC session '{}': {}", params.host, e);
+            // The tab stays: mark it failed, as every ended session is.
+            notebook.mark_tab_disconnected(session_id);
         }
     }
 
@@ -769,9 +888,13 @@ fn start_quick_vnc(
     split_view.widget().set_vexpand(false);
     notebook.widget().set_vexpand(true);
     notebook.show_tab_view_content();
+    Some(session_id)
 }
 
-/// Shows the quick connect dialog with optional state for template access
+/// Shows the quick connect dialog with optional state for template access.
+///
+/// `prefill` is a link the dialog is filled in from (issue #487); the user
+/// still has to press Connect.
 pub fn show_quick_connect_dialog_with_state(
     window: &gtk4::Window,
     notebook: SharedNotebook,
@@ -779,6 +902,7 @@ pub fn show_quick_connect_dialog_with_state(
     sidebar: SharedSidebar,
     state: Option<&SharedAppState>,
     history: super::types::SharedQuickConnectHistory,
+    prefill: Option<&rustconn_core::connection_link::ConnectionLink>,
 ) {
     // Collect templates if state is available
     let templates: Vec<rustconn_core::models::ConnectionTemplate> = state
@@ -1049,6 +1173,21 @@ pub fn show_quick_connect_dialog_with_state(
         *port_manually_changed_clone.borrow_mut() = false;
     });
 
+    // A link (issue #487) fills the form in for the user to check, and nothing
+    // connects until Connect is pressed. After the protocol handler above, so
+    // the link's port replaces the default that picking the protocol sets. A
+    // password is never in a link: the field stays empty.
+    if let Some(link) = prefill {
+        let index = QUICK_CONNECT_PROTOCOLS
+            .iter()
+            .position(|protocol| *protocol == link.protocol())
+            .unwrap_or_default();
+        protocol_dropdown.set_selected(index as u32);
+        host_entry.set_text(link.host());
+        port_spin.set_value(f64::from(link.port()));
+        user_entry.set_text(link.username().unwrap_or_default());
+    }
+
     // Connect quick connect button
     let window_clone = quick_dialog.clone();
     let host_clone = host_entry;
@@ -1115,12 +1254,20 @@ pub fn show_quick_connect_dialog_with_state(
         };
 
         let state = state_for_connect.as_ref();
-        match protocol_idx {
+        let session = match protocol_idx {
             0 => start_quick_ssh(&notebook, state, &params, &terminal_settings),
             1 => start_quick_rdp(&notebook, &split_view, &sidebar, &params),
             2 => start_quick_vnc(&notebook, &split_view, &sidebar, &params),
             3 => start_quick_telnet(&notebook, state, &params, &terminal_settings),
             _ => start_quick_ssh(&notebook, state, &params, &terminal_settings),
+        };
+        // So a link to the same endpoint focuses this tab (issue #487).
+        if let Some(session_id) = session {
+            let protocol = QUICK_CONNECT_PROTOCOLS
+                .get(protocol_idx as usize)
+                .copied()
+                .unwrap_or(rustconn_core::models::ProtocolType::Ssh);
+            super::types::record_quick_session(session_id, protocol, &params.host, params.port);
         }
 
         window_clone.close();

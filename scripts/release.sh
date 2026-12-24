@@ -29,6 +29,26 @@
 
 set -euo pipefail
 
+# The rustup toolchain first, so the cargo gates below build with the compiler
+# rust-toolchain.toml pins. On the Linux box ~/.cargo/bin is not on PATH at all;
+# on the macOS box, where releases are prepared, it comes after
+# /opt/homebrew/bin, whose cargo and rustc ignore the pin. The documented
+# `PATH="$HOME/.cargo/bin:$PATH" ./scripts/release.sh --dry-run` keeps working.
+if [[ -d "$HOME/.cargo/bin" ]]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+fi
+
+# A multi-user Nix install puts nix on PATH only through /etc/profile.d/nix.sh,
+# which a non-login shell (an IDE terminal, `bash --noprofile`) never reads; the
+# flake gate in 5e then reported "nix is not installed" on a machine that has it.
+# Appended, not prepended: a nix already on PATH keeps precedence.
+NIX_DEFAULT_BIN=/nix/var/nix/profiles/default/bin
+if ! command -v nix >/dev/null && [[ -x "$NIX_DEFAULT_BIN/nix" ]]; then
+    PATH="$PATH:$NIX_DEFAULT_BIN"
+    export PATH
+fi
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Colors (only when stdout is a TTY)
 # ──────────────────────────────────────────────────────────────────────────────
@@ -255,6 +275,16 @@ if command -v appstreamcli >/dev/null; then
     ok "metainfo.xml passes appstreamcli validate"
 else
     skipped "AppStream validation" "appstreamcli is not installed"
+fi
+
+# 4b2. Metainfo screenshots are pinned to this release's tag
+#      A URL on `main` changes under a published release whenever a picture is
+#      replaced; scripts/bump-version.sh rewrites them to /v<version>/.
+if grep -q "/rustconn/assets/screenshots/" "$METAINFO"; then
+    if grep "/rustconn/assets/screenshots/" "$METAINFO" | grep -qv "/RustConn/v${VERSION_RE}/"; then
+        fail "$METAINFO has screenshot URLs not pinned to v$VERSION (run scripts/bump-version.sh $VERSION --write)"
+    fi
+    ok "metainfo.xml screenshots are pinned to v$VERSION"
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -895,14 +925,19 @@ else
 
     info "Running: cargo clippy --all-targets --quiet -- -D warnings"
     # On macOS, gdk4-wayland cannot build (no Wayland). Exclude it via --no-default-features
-    # for the GUI crate and re-enable all other defaults.
+    # for the GUI crate and use the .app's own feature set instead, read from the
+    # script that builds the bundle. This gate used to keep a copy of that set,
+    # which fell behind it: `adw-1-8`, and no `bitwarden-serve`, `gtk-4-24` or
+    # `vte-0-84`, so the release checked a GUI build the .app is not.
     if [[ "$(uname -s)" == "Darwin" ]]; then
+        MACOS_FEATURES="$(./scripts/macos-build.sh --print-features)" \
+            || fail "could not read the macOS feature set from scripts/macos-build.sh"
         cargo clippy --all-targets --quiet \
             -p rustconn-core -p rustconn-cli \
             -- -D warnings || fail "cargo clippy reported warnings"
         cargo clippy --all-targets --quiet \
             -p rustconn --no-default-features \
-            --features "tray-macos,system-keyring,vnc-embedded,rdp-embedded,gfx-h264,rdp-audio,rd-gateway,adw-1-8" \
+            --features "$MACOS_FEATURES" \
             -- -D warnings || fail "cargo clippy reported warnings (rustconn)"
     else
         cargo clippy --all-targets --quiet -- -D warnings || fail "cargo clippy reported warnings"
@@ -917,8 +952,9 @@ else
         # with macOS-compatible features for the GUI crate.
         if [[ "$(uname -s)" == "Darwin" ]]; then
             cargo test -p rustconn-core -p rustconn-cli || fail "cargo test failed"
+            # MACOS_FEATURES was read from macos-build.sh by the clippy step above.
             cargo test -p rustconn --no-default-features \
-                --features "tray-macos,system-keyring,vnc-embedded,rdp-embedded,gfx-h264,rdp-audio,rd-gateway,adw-1-8" \
+                --features "$MACOS_FEATURES" \
                 || fail "cargo test failed (rustconn)"
         else
             cargo test --workspace || fail "cargo test failed"

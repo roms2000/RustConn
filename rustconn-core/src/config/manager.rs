@@ -31,6 +31,9 @@ const TRASH_FILE: &str = "trash.toml";
 const WORKSPACE_PROFILES_FILE: &str = "workspace_profiles.toml";
 const TOMBSTONES_FILE: &str = "tombstones.toml";
 const CONFIG_FILE: &str = "config.toml";
+/// The secret backend profiles, apart from `config.toml`: see
+/// [`super::settings::BackendProfilesFile`].
+const PROFILES_FILE: &str = "secret_backends.toml";
 
 /// How long a config write waits for the `.lock` another *process* holds.
 ///
@@ -242,6 +245,8 @@ pub struct ConfigManager {
     config_dir: PathBuf,
     /// Whether `ensure_config_dir()` has already succeeded (avoids repeated syscalls)
     dir_ensured: std::sync::Arc<AtomicBool>,
+    /// Do not overwrite either settings file if startup could not preserve it.
+    settings_write_blocked: std::sync::Arc<AtomicBool>,
     /// Marked files this process loaded that a newer `RustConn` wrote and that
     /// have not been backed up yet.
     ///
@@ -259,6 +264,40 @@ pub struct ConfigManager {
     marker_seen: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
 }
 
+/// The configuration directory chosen for this process, if any.
+static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Makes this process use `dir` as its RustConn configuration directory.
+///
+/// Meant for `--config-dir` at startup, before anything reads a configuration
+/// file. Returns `false` when a directory was already chosen; the first call
+/// wins, so a later one cannot move the directory under a running program.
+pub fn set_config_dir_override(dir: PathBuf) -> bool {
+    CONFIG_DIR_OVERRIDE.set(dir).is_ok()
+}
+
+/// The directory [`set_config_dir_override`] chose, else the non-empty
+/// `RUSTCONN_CONFIG_DIR` environment variable, else `None`.
+#[must_use]
+pub fn config_dir_override() -> Option<PathBuf> {
+    if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
+        return Some(dir.clone());
+    }
+    std::env::var_os("RUSTCONN_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The RustConn configuration directory: the override of
+/// [`config_dir_override`], else `<user config dir>/rustconn`.
+///
+/// Everything that keeps a file beside `config.toml` resolves its directory
+/// here, so a run with another directory does not write into the default one.
+#[must_use]
+pub fn rustconn_config_dir() -> Option<PathBuf> {
+    config_dir_override().or_else(|| dirs::config_dir().map(|dir| dir.join("rustconn")))
+}
+
 impl ConfigManager {
     /// File name of the application settings, for [`Self::quarantine_unreadable`].
     pub const SETTINGS_FILE_NAME: &str = CONFIG_FILE;
@@ -271,18 +310,20 @@ impl ConfigManager {
 
     /// Creates a new `ConfigManager` with the default configuration directory
     ///
-    /// The default directory is `~/.config/rustconn/`
+    /// The default directory is `~/.config/rustconn/`, unless
+    /// [`set_config_dir_override`] or the `RUSTCONN_CONFIG_DIR` environment
+    /// variable names another (see [`rustconn_config_dir`]).
     ///
     /// # Errors
     ///
     /// Returns an error if the home directory cannot be determined.
     pub fn new() -> ConfigResult<Self> {
-        let config_dir = dirs::config_dir()
-            .ok_or_else(|| ConfigError::NotFound(PathBuf::from("~/.config")))?
-            .join("rustconn");
+        let config_dir = rustconn_config_dir()
+            .ok_or_else(|| ConfigError::NotFound(PathBuf::from("~/.config")))?;
         Ok(Self {
             config_dir,
             dir_ensured: std::sync::Arc::new(AtomicBool::new(false)),
+            settings_write_blocked: std::sync::Arc::default(),
             newer_files: std::sync::Arc::default(),
             marker_seen: std::sync::Arc::default(),
         })
@@ -296,6 +337,7 @@ impl ConfigManager {
         Self {
             config_dir,
             dir_ensured: std::sync::Arc::new(AtomicBool::new(false)),
+            settings_write_blocked: std::sync::Arc::default(),
             newer_files: std::sync::Arc::default(),
             marker_seen: std::sync::Arc::default(),
         }
@@ -320,7 +362,8 @@ impl ConfigManager {
             return Ok(());
         }
 
-        if !self.config_dir.exists() {
+        let created = !self.config_dir.exists();
+        if created {
             fs::create_dir_all(&self.config_dir).map_err(|e| {
                 ConfigError::Write(format!(
                     "Failed to create config directory {}: {}",
@@ -330,9 +373,12 @@ impl ConfigManager {
             })?;
         }
 
-        // Restrict directory permissions to owner-only (0700)
+        // Restrict directory permissions to owner-only (0700), but only on a
+        // directory RustConn made or one that already holds its `config.toml`:
+        // `--config-dir` can name any folder of the user's, which is not ours
+        // to chmod.
         #[cfg(unix)]
-        {
+        if created || self.config_dir.join(CONFIG_FILE).is_file() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700)).map_err(
                 |e| {
@@ -698,11 +744,22 @@ impl ConfigManager {
     ///
     /// Returns an error if the file exists but cannot be parsed.
     pub fn load_connections(&self) -> ConfigResult<Vec<Connection>> {
-        let path = self.config_dir.join(CONNECTIONS_FILE);
-        let file: ConnectionsFile = self.load_marked_toml_file(&path)?;
-        let connections = file.connections.into_owned();
+        let connections = self.read_connections()?;
         warn_invalid("connection", &Self::validate_connections(&connections));
         Ok(connections)
+    }
+
+    /// Reads the connections file without the validation warnings
+    /// [`Self::load_connections`] logs.
+    ///
+    /// For the read inside [`Self::save_connections_merged`], which only looks
+    /// for what another process wrote. The load before it has warned about
+    /// the file already, and a `rustconn-cli` command, which loads and then
+    /// saves, would otherwise print each warning twice.
+    fn read_connections(&self) -> ConfigResult<Vec<Connection>> {
+        let path = self.config_dir.join(CONNECTIONS_FILE);
+        let file: ConnectionsFile = self.load_marked_toml_file(&path)?;
+        Ok(file.connections.into_owned())
     }
 
     /// Copies `connections.toml` to `connections.toml.<tag>.bak` (owner-only)
@@ -783,11 +840,17 @@ impl ConfigManager {
     ///
     /// Returns an error if the file exists but cannot be parsed.
     pub fn load_groups(&self) -> ConfigResult<Vec<ConnectionGroup>> {
-        let path = self.config_dir.join(GROUPS_FILE);
-        let file: GroupsFile = self.load_marked_toml_file(&path)?;
-        let groups = file.groups.into_owned();
+        let groups = self.read_groups()?;
         warn_invalid("group", &Self::validate_groups(&groups));
         Ok(groups)
+    }
+
+    /// Reads the groups file without the validation warnings
+    /// [`Self::load_groups`] logs; see [`Self::read_connections`].
+    fn read_groups(&self) -> ConfigResult<Vec<ConnectionGroup>> {
+        let path = self.config_dir.join(GROUPS_FILE);
+        let file: GroupsFile = self.load_marked_toml_file(&path)?;
+        Ok(file.groups.into_owned())
     }
 
     /// Saves connection groups to the configuration file
@@ -852,7 +915,7 @@ impl ConfigManager {
     ) -> ConfigResult<()> {
         self.ensure_config_dir()?;
         let path = self.config_dir.join(CONNECTIONS_FILE);
-        self.merge_save_list(&path, base, mine, Self::load_connections, |merged| {
+        self.merge_save_list(&path, base, mine, Self::read_connections, |merged| {
             Self::render_connections(merged)
         })
     }
@@ -887,7 +950,7 @@ impl ConfigManager {
     ) -> ConfigResult<()> {
         self.ensure_config_dir()?;
         let path = self.config_dir.join(GROUPS_FILE);
-        self.merge_save_list(&path, base, mine, Self::load_groups, |merged| {
+        self.merge_save_list(&path, base, mine, Self::read_groups, |merged| {
             Self::render_toml(&GroupsFile {
                 written_by: Some(RUNNING_VERSION.to_owned()),
                 groups: std::borrow::Cow::Borrowed(merged),
@@ -1331,13 +1394,71 @@ impl ConfigManager {
     ///
     /// Returns an error if the file exists but cannot be parsed.
     pub fn load_settings(&self) -> ConfigResult<AppSettings> {
+        let mut settings = self.load_main_settings()?;
+        self.load_profiles_into(&mut settings.secrets)?;
+        settings.secrets.normalize_profiles(&self.config_dir);
+        Ok(settings)
+    }
+
+    fn load_main_settings(&self) -> ConfigResult<AppSettings> {
         let path = self.config_dir.join(CONFIG_FILE);
-        if !path.exists() {
-            return Ok(AppSettings::default());
-        }
         let settings: AppSettings = Self::load_toml_file(&path)?;
         self.note_written_by(&path, settings.written_by.as_deref());
         Ok(settings)
+    }
+
+    /// Loads both settings files independently, preserving unreadable files before falling back.
+    ///
+    /// The returned paths identify the exact copies startup can show the user.
+    #[must_use]
+    pub fn load_startup_settings(&self) -> (AppSettings, Vec<PathBuf>) {
+        let mut kept = Vec::new();
+        let mut recover = |name| match self.quarantine_unreadable(name) {
+            Ok(copy) => {
+                tracing::warn!(file = name, kept_as = %copy.display(), "Preserved unreadable settings file");
+                kept.push(copy);
+            }
+            Err(error) => {
+                self.settings_write_blocked.store(true, Ordering::Release);
+                tracing::warn!(file = name, %error, "Cannot preserve settings; refusing subsequent saves");
+            }
+        };
+        let mut settings = self.load_main_settings().unwrap_or_else(|_| {
+            recover(CONFIG_FILE);
+            AppSettings::default()
+        });
+        if self.load_profiles_into(&mut settings.secrets).is_err() {
+            recover(PROFILES_FILE);
+        }
+        settings.secrets.normalize_profiles(&self.config_dir);
+        (settings, kept)
+    }
+
+    /// Reads the backend profiles from [`PROFILES_FILE`] into `secrets`.
+    ///
+    /// Without that file the profiles stay as `config.toml` had them: the
+    /// next save moves them into the file (a configuration written before
+    /// profiles had a file of their own). With it, the file wins.
+    fn load_profiles_into(
+        &self,
+        secrets: &mut super::settings::SecretSettings,
+    ) -> ConfigResult<()> {
+        let path = self.config_dir.join(PROFILES_FILE);
+        if !path
+            .try_exists()
+            .map_err(|e| ConfigError::Parse(format!("Failed to inspect {}: {e}", path.display())))?
+        {
+            return Ok(());
+        }
+        let file: super::settings::BackendProfilesFile = Self::load_toml_file(&path)?;
+        if !secrets.backend_profiles.is_empty() {
+            tracing::warn!(
+                "config.toml also lists secret backend profiles; the ones in {PROFILES_FILE} are used"
+            );
+        }
+        secrets.default_profile_name = file.default_profile_name;
+        secrets.backend_profiles = file.backend_profiles;
+        Ok(())
     }
 
     /// Saves application settings to the configuration file
@@ -1352,6 +1473,11 @@ impl ConfigManager {
     /// [`ConfigError::RestoredPendingRestart`] (nothing is written) when a backup
     /// was restored in this process and the application has not restarted.
     pub fn save_settings(&self, settings: &AppSettings) -> ConfigResult<()> {
+        if self.settings_write_blocked.load(Ordering::Acquire) {
+            return Err(ConfigError::Write(
+                "An unreadable settings file could not be backed up".into(),
+            ));
+        }
         if self.settings_frozen_by_restore() {
             tracing::warn!(
                 dir = %self.config_dir.display(),
@@ -1364,10 +1490,17 @@ impl ConfigManager {
         // Stamped on a copy, never on `settings`: the caller's value keeps the
         // marker it was loaded with, so a save cannot make two in-memory settings
         // compare unequal and send a "settings changed" check round again.
-        let stamped = AppSettings {
+        let mut stamped = AppSettings {
             written_by: Some(RUNNING_VERSION.to_owned()),
             ..settings.clone()
         };
+        // The profiles go to their own file, written first: if writing
+        // `config.toml` then fails, the profiles it no longer lists are kept.
+        let profiles = stamped.secrets.take_profiles();
+        let profiles_path = self.config_dir.join(PROFILES_FILE);
+        if !profiles.is_empty() || profiles_path.exists() {
+            self.save_toml_file(&profiles_path, &profiles)?;
+        }
         self.save_toml_file(&path, &stamped)
     }
 
@@ -1415,13 +1548,16 @@ impl ConfigManager {
     where
         T: serde::de::DeserializeOwned + Default,
     {
-        if !path.exists() {
-            return Ok(T::default());
-        }
-
-        let content = fs::read_to_string(path)
-            .map_err(|e| ConfigError::Parse(format!("Failed to read {}: {}", path.display(), e)))?;
-
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) => {
+                return Err(ConfigError::Parse(format!(
+                    "Failed to read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
         Self::parse_toml(&content, path)
     }
 
@@ -1687,6 +1823,7 @@ impl ConfigManager {
         TEMPLATES_FILE,
         HISTORY_FILE,
         CONFIG_FILE,
+        PROFILES_FILE,
     ];
 
     /// Creates a ZIP backup of all configuration files.
@@ -1783,7 +1920,7 @@ impl ConfigManager {
             // ponytail: frozen until restart, no live reload; see issue #470.
             // Only config.toml holds what the stale in-memory settings would
             // overwrite; the other files are merged on save.
-            if name_str == CONFIG_FILE
+            if (name_str == CONFIG_FILE || name_str == PROFILES_FILE)
                 && let Ok(mut dirs) = RESTORED_DIRS.lock()
             {
                 dirs.insert(self.config_dir.clone());
@@ -1914,6 +2051,33 @@ mod tests {
         // Loading must not rewrite or remove anything on disk.
         assert_eq!(fs::read(&conns_file).unwrap(), before.0);
         assert_eq!(fs::read(&groups_file).unwrap(), before.1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_config_dir_leaves_a_foreign_directory_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let foreign = temp.path().join("shared");
+        fs::create_dir(&foreign).unwrap();
+        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o755)).unwrap();
+        ConfigManager::with_config_dir(foreign.clone())
+            .ensure_config_dir()
+            .unwrap();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&foreign), 0o755);
+
+        let fresh = temp.path().join("fresh");
+        ConfigManager::with_config_dir(fresh.clone())
+            .ensure_config_dir()
+            .unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+
+        fs::write(foreign.join("config.toml"), "").unwrap();
+        ConfigManager::with_config_dir(foreign.clone())
+            .ensure_config_dir()
+            .unwrap();
+        assert_eq!(mode(&foreign), 0o700);
     }
 
     #[test]
@@ -2703,5 +2867,196 @@ mod tests {
         // A legacy file with no marker at all still loads.
         fs::write(&path, "tombstones = []\n").unwrap();
         assert!(manager.load_tombstones().unwrap().is_empty());
+    }
+
+    fn work_profile(manager: &ConfigManager) -> crate::config::SecretBackendProfile {
+        crate::config::SecretBackendProfile::new(
+            "Work".to_owned(),
+            crate::config::SecretBackendType::Bitwarden,
+            manager.config_dir(),
+        )
+    }
+
+    #[test]
+    fn profiles_are_saved_in_their_own_file() {
+        let (manager, _temp) = create_test_manager();
+        let mut settings = AppSettings::default();
+        settings.secrets.default_profile_name = Some("Home".to_owned());
+        settings
+            .secrets
+            .backend_profiles
+            .push(work_profile(&manager));
+        manager.save_settings(&settings).unwrap();
+
+        let config = fs::read_to_string(manager.config_dir().join(CONFIG_FILE)).unwrap();
+        assert!(!config.contains("backend_profiles"), "{config}");
+        assert!(!config.contains("default_profile_name"), "{config}");
+        assert!(manager.config_dir().join(PROFILES_FILE).is_file());
+
+        let loaded = manager.load_settings().unwrap();
+        assert_eq!(
+            loaded.secrets.backend_profiles,
+            settings.secrets.backend_profiles
+        );
+        assert_eq!(loaded.secrets.default_profile_name.as_deref(), Some("Home"));
+    }
+
+    #[test]
+    fn startup_preserves_the_unreadable_file_and_loads_the_other() {
+        for damaged in [CONFIG_FILE, PROFILES_FILE] {
+            let (manager, _temp) = create_test_manager();
+            let mut settings = AppSettings::default();
+            settings.terminal.font_size = 23;
+            settings
+                .secrets
+                .backend_profiles
+                .push(work_profile(&manager));
+            manager.save_settings(&settings).unwrap();
+            fs::write(manager.config_dir().join(damaged), b"[broken").unwrap();
+            assert!(manager.load_settings().is_err());
+            let (loaded, copies) = manager.load_startup_settings();
+            assert_eq!(copies.len(), 1);
+            manager.save_settings(&loaded).unwrap();
+            assert_eq!(fs::read(&copies[0]).unwrap(), b"[broken");
+            let reloaded = manager.load_settings().unwrap();
+            if damaged == CONFIG_FILE {
+                assert_eq!(
+                    reloaded.secrets.backend_profiles,
+                    settings.secrets.backend_profiles
+                );
+            } else {
+                assert_eq!(reloaded.terminal.font_size, 23);
+            }
+        }
+    }
+    #[test]
+    fn failed_startup_backup_blocks_later_settings_writes() {
+        let (manager, _temp) = create_test_manager();
+        manager.save_settings(&AppSettings::default()).unwrap();
+        fs::create_dir(manager.config_dir().join(PROFILES_FILE)).unwrap();
+        let path = manager.config_dir().join(CONFIG_FILE);
+        let before = fs::read(&path).unwrap();
+        let other = manager.clone();
+        let (mut fallback, copies) = manager.load_startup_settings();
+        assert!(copies.is_empty());
+        fallback.terminal.font_size = 23;
+        assert!(manager.save_settings(&fallback).is_err());
+        assert!(other.save_settings(&fallback).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    /// What an older version does to `config.toml` cannot touch the profiles.
+    #[test]
+    fn rewriting_config_toml_keeps_the_profiles() {
+        let (manager, _temp) = create_test_manager();
+        let mut settings = AppSettings::default();
+        settings
+            .secrets
+            .backend_profiles
+            .push(work_profile(&manager));
+        manager.save_settings(&settings).unwrap();
+
+        fs::write(
+            manager.config_dir().join(CONFIG_FILE),
+            "[terminal]\nfont_size = 13\n",
+        )
+        .unwrap();
+        let loaded = manager.load_settings().unwrap();
+        assert_eq!(
+            loaded.secrets.backend_profiles,
+            settings.secrets.backend_profiles
+        );
+    }
+
+    #[test]
+    fn profiles_listed_in_config_toml_move_to_their_file_on_save() {
+        let (manager, _temp) = create_test_manager();
+        let mut legacy = AppSettings::default();
+        legacy.secrets.backend_profiles.push(work_profile(&manager));
+        let text = toml::to_string_pretty(&legacy).unwrap();
+        fs::write(manager.config_dir().join(CONFIG_FILE), text).unwrap();
+
+        let loaded = manager.load_settings().unwrap();
+        assert_eq!(
+            loaded.secrets.backend_profiles,
+            legacy.secrets.backend_profiles
+        );
+        manager.save_settings(&loaded).unwrap();
+
+        let config = fs::read_to_string(manager.config_dir().join(CONFIG_FILE)).unwrap();
+        assert!(!config.contains("backend_profiles"), "{config}");
+        let again = manager.load_settings().unwrap();
+        assert_eq!(
+            again.secrets.backend_profiles,
+            legacy.secrets.backend_profiles
+        );
+    }
+
+    #[test]
+    fn removing_the_last_profile_is_saved() {
+        let (manager, _temp) = create_test_manager();
+        let mut settings = AppSettings::default();
+        settings
+            .secrets
+            .backend_profiles
+            .push(work_profile(&manager));
+        manager.save_settings(&settings).unwrap();
+        settings.secrets.backend_profiles.clear();
+        manager.save_settings(&settings).unwrap();
+        assert!(
+            manager
+                .load_settings()
+                .unwrap()
+                .secrets
+                .backend_profiles
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_profile_loaded_with_a_foreign_data_dir_gets_its_own() {
+        let (manager, _temp) = create_test_manager();
+        let mut settings = AppSettings::default();
+        let mut profile = work_profile(&manager);
+        let id = profile.id;
+        profile.settings.bitwarden_data_dir = Some(PathBuf::from("/home/someone/important"));
+        settings.secrets.backend_profiles.push(profile);
+        manager.save_settings(&settings).unwrap();
+
+        let loaded = manager.load_settings().unwrap();
+        assert_eq!(
+            loaded.secrets.backend_profiles[0]
+                .settings
+                .bitwarden_data_dir,
+            Some(manager.config_dir().join("bitwarden").join(id.to_string()))
+        );
+    }
+
+    #[test]
+    fn only_a_profiles_own_data_dir_is_removed() {
+        use crate::config::{SecretBackendProfile, remove_profile_data_dir};
+        let (manager, _temp) = create_test_manager();
+        let root = manager.config_dir();
+        let id = uuid::Uuid::new_v4();
+        let own = SecretBackendProfile::data_dir(root, id);
+        fs::create_dir_all(own.join("data")).unwrap();
+        fs::write(own.join("data").join("data.json"), "{}").unwrap();
+        remove_profile_data_dir(root, id).unwrap();
+        assert!(!own.exists());
+        // Nothing there is nothing to remove.
+        remove_profile_data_dir(root, id).unwrap();
+
+        #[cfg(unix)]
+        {
+            // A link in its place pointing elsewhere is refused, and the
+            // directory it points at is kept.
+            let elsewhere = root.join("keep-me");
+            fs::create_dir_all(&elsewhere).unwrap();
+            let linked = uuid::Uuid::new_v4();
+            std::os::unix::fs::symlink(&elsewhere, SecretBackendProfile::data_dir(root, linked))
+                .unwrap();
+            assert!(remove_profile_data_dir(root, linked).is_err());
+            assert!(elsewhere.is_dir());
+        }
     }
 }

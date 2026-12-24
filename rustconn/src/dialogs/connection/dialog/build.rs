@@ -33,7 +33,7 @@ impl ConnectionDialog {
     )]
     pub fn new(parent: Option<&gtk4::Window>, state: crate::state::SharedAppState) -> Self {
         let (dialog, header, save_btn, test_btn) = Self::create_window_with_header(parent);
-        let view_stack = Self::create_view_stack(&dialog, &header);
+        let (view_stack, dynamic_banner) = Self::create_view_stack(&dialog, &header);
 
         // === Basic Tab ===
         let basic = crate::dialogs::connection::general_tab::create_basic_tab();
@@ -67,7 +67,17 @@ impl ConnectionDialog {
         let username_load_button = basic.username_load_button.clone();
         let domain_load_button = basic.domain_load_button.clone();
         let script_command_entry = basic.script_command_entry.clone();
-        let kdbx_override_entry = basic.kdbx_override_entry.clone();
+        let secret_backend_picker = basic.secret_backend_picker.clone();
+        let vault_entry_row = basic.vault_entry_row.clone();
+        secret_backend_picker.fill(&state.borrow().settings().secrets);
+        secret_backend_picker.connect_new_backend(&state);
+        {
+            // Like the KeePass row: shown with the password row, which the
+            // Vault source shows.
+            let picker = secret_backend_picker.clone();
+            picker.set_shown(password_row.is_visible());
+            password_row.connect_visible_notify(move |row| picker.set_shown(row.is_visible()));
+        }
         let script_test_button = basic.script_test_button.clone();
         let script_row = basic.script_row.clone();
         // Wrap basic grid in ScrolledWindow for consistent styling
@@ -157,6 +167,12 @@ impl ConnectionDialog {
 
         protocol_stack.add_named(&ssh_widgets.container, Some("ssh"));
 
+        // The FreeRDP clients for the RDP panel's dropdown and for mapping its
+        // selection back on save. Asked once per dialog: under Flatpak each
+        // client missing from the sandbox is a `flatpak-spawn --host` round
+        // trip, here on the GTK thread, and two separate lists could disagree.
+        let freerdp_clients = crate::embedded_rdp::detect::available_freerdp_clients();
+
         // RDP options
         let (
             rdp_box,
@@ -209,7 +225,7 @@ impl ConnectionDialog {
             rdp_auto_reconnect_check,
             rdp_keyboard_hook_dropdown,
             rdp_monitors_entry,
-        ) = crate::dialogs::connection::rdp::create_rdp_options();
+        ) = crate::dialogs::connection::rdp::create_rdp_options(&freerdp_clients);
         protocol_stack.add_named(&rdp_box, Some("rdp"));
 
         // VNC options
@@ -231,6 +247,9 @@ impl ConnectionDialog {
             vnc_jump_host_dropdown,
             vnc_accept_certificate_check,
             vnc_mptcp_check,
+            vnc_desktop_size_dropdown,
+            vnc_resolution_width_spin,
+            vnc_resolution_height_spin,
         ) = crate::dialogs::connection::vnc::create_vnc_options();
         protocol_stack.add_named(&vnc_box, Some("vnc"));
 
@@ -284,6 +303,7 @@ impl ConnectionDialog {
             zt_hoop_gateway_url_entry,
             zt_hoop_grpc_url_entry,
             zt_generic_command_entry,
+            zt_generic_keep_shell_row,
             zt_custom_args_entry,
         ) = crate::dialogs::connection::zerotrust::create_zerotrust_options();
         protocol_stack.add_named(&zt_box, Some("zerotrust"));
@@ -583,9 +603,8 @@ impl ConnectionDialog {
             Rc::new(RefCell::new(vec![(None, i18n("(None)"))]));
         let rdp_connections_data: Rc<RefCell<Vec<(Option<Uuid>, String)>>> =
             Rc::new(RefCell::new(vec![(None, i18n("(None)"))]));
-        let rdp_freerdp_clients_data: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(
-            crate::embedded_rdp::detect::available_freerdp_clients(),
-        ));
+        let rdp_freerdp_clients_data: Rc<RefCell<Vec<String>>> =
+            Rc::new(RefCell::new(freerdp_clients));
         let vnc_connections_data: Rc<RefCell<Vec<(Option<Uuid>, String)>>> =
             Rc::new(RefCell::new(vec![(None, i18n("(None)"))]));
         let vnc_viewers_data: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(
@@ -718,6 +737,9 @@ impl ConnectionDialog {
             &vnc_jump_host_dropdown,
             &vnc_accept_certificate_check,
             &vnc_mptcp_check,
+            &vnc_desktop_size_dropdown,
+            &vnc_resolution_width_spin,
+            &vnc_resolution_height_spin,
             &vnc_connections_data,
             &vnc_viewers_data,
             &spice_tls_check,
@@ -760,6 +782,7 @@ impl ConnectionDialog {
             &zt_hoop_gateway_url_entry,
             &zt_hoop_grpc_url_entry,
             &zt_generic_command_entry,
+            &zt_generic_keep_shell_row,
             &zt_custom_args_entry,
             &telnet_custom_args_entry,
             &telnet_backspace_dropdown,
@@ -831,7 +854,8 @@ impl ConnectionDialog {
             &theme_cursor_button,
             &connections_data,
             &script_command_entry,
-            &kdbx_override_entry,
+            &secret_backend_picker,
+            &vault_entry_row,
             &monitoring_combo,
             &recording_toggle,
             &highlight_rules,
@@ -868,7 +892,9 @@ impl ConnectionDialog {
             tags_entry,
             protocol_dropdown,
             protocol_stack,
+            view_stack: view_stack.clone(),
             password_source_dropdown,
+            pw_source_row,
             password_entry,
             password_load_button,
             vault_test_button,
@@ -876,7 +902,9 @@ impl ConnectionDialog {
             variable_dropdown,
             variable_row,
             script_command_entry,
-            kdbx_override_entry,
+            secret_backend_picker,
+            vault_entry_row,
+            vault_import: Rc::default(),
             script_test_button,
             script_row,
             group_dropdown,
@@ -903,6 +931,7 @@ impl ConnectionDialog {
             network_mode_row,
             fallback_jump_hosts,
             offer_as_jump_host_row,
+            dynamic_banner,
             ssh_jump_host_dropdown,
             ssh_jump_host_row,
             ssh_proxy_entry,
@@ -998,6 +1027,9 @@ impl ConnectionDialog {
             vnc_jump_host_dropdown,
             vnc_accept_certificate_check,
             vnc_mptcp_check,
+            vnc_desktop_size_dropdown,
+            vnc_resolution_width_spin,
+            vnc_resolution_height_spin,
             vnc_connections_data,
             vnc_viewers_data,
             spice_tls_check,
@@ -1047,6 +1079,7 @@ impl ConnectionDialog {
             zt_hoop_gateway_url_entry,
             zt_hoop_grpc_url_entry,
             zt_generic_command_entry,
+            zt_generic_keep_shell_row,
             zt_custom_args_entry,
             telnet_custom_args_entry,
             telnet_backspace_dropdown,
@@ -1158,6 +1191,7 @@ impl ConnectionDialog {
         // Keep the ProxyJump subtitle in step with Network Mode. The two live on
         // different pages, so without this the subtitle only ever showed the
         // stored mode (issue #301).
+        result.remember_last_tab();
         result.wire_network_mode_row();
 
         // Wire up Group Inheritance
@@ -1188,9 +1222,16 @@ impl ConnectionDialog {
             let username_entry_clone = username_entry.clone();
             let domain_entry_clone = domain_entry.clone();
 
+            let backend_picker = result.secret_backend_picker.clone();
             group_dropdown.connect_selected_notify(move |dropdown| {
                 let idx = dropdown.selected();
                 update_buttons_clone(idx);
+                backend_picker.set_parent_group(
+                    groups_data_clone
+                        .borrow()
+                        .get(idx as usize)
+                        .and_then(|(id, _)| *id),
+                );
 
                 // Auto-populate if fields are empty
                 if idx > 0 {

@@ -29,7 +29,20 @@ pub fn show_new_connection_dialog(
     sidebar: SharedSidebar,
 ) {
     // Always show regular connection dialog (no template picker)
-    show_new_connection_dialog_internal(window, state, sidebar, None, None, None);
+    show_new_connection_dialog_internal(window, state, sidebar, None, None, None, false);
+}
+
+/// Shows the new connection dialog with the vault entry chooser over it, for
+/// "New Connection from Vault Entry…": the picked entry fills the dialog in.
+/// The group selected in the sidebar, if any, is preselected, so the entries
+/// are those of the backend the connection will use.
+pub fn show_new_connection_from_vault_entry(
+    window: &gtk4::Window,
+    state: SharedAppState,
+    sidebar: SharedSidebar,
+    group_id: Option<Uuid>,
+) {
+    show_new_connection_dialog_internal(window, state, sidebar, None, group_id, None, true);
 }
 
 /// Shows the new connection dialog with a pre-selected group
@@ -39,7 +52,7 @@ pub fn show_new_connection_dialog_in_group(
     sidebar: SharedSidebar,
     group_id: Uuid,
 ) {
-    show_new_connection_dialog_internal(window, state, sidebar, None, Some(group_id), None);
+    show_new_connection_dialog_internal(window, state, sidebar, None, Some(group_id), None, false);
 }
 
 /// Shows the new connection dialog pre-filled with data from a `Connection`.
@@ -68,6 +81,7 @@ pub fn show_new_connection_dialog_internal(
     template: Option<rustconn_core::models::ConnectionTemplate>,
     group_id: Option<Uuid>,
     on_created: Option<Rc<dyn Fn()>>,
+    from_vault_entry: bool,
 ) {
     let dialog = ConnectionDialog::new(Some(&window.clone().upcast()), state.clone());
     dialog.setup_key_file_chooser(Some(&window.clone().upcast()));
@@ -208,6 +222,9 @@ pub fn show_new_connection_dialog_internal(
             }
         }
     });
+    if from_vault_entry {
+        dialog.start_vault_import();
+    }
 }
 
 /// Internal: shows the new connection dialog pre-filled with an existing Connection object.
@@ -430,6 +447,7 @@ pub fn show_new_group_dialog_with_parent(
     icon_row.set_tooltip_text(Some(&i18n(
         "Enter an emoji (e.g. 🇺🇦) or GTK icon name (e.g. starred-symbolic)",
     )));
+    icon_row.add_suffix(&crate::dialogs::icon_picker::button(&icon_row));
     details_group.add(&icon_row);
 
     // Parent group dropdown
@@ -1142,10 +1160,16 @@ fn store_imported_credentials_in_background(
             }
             Err(e) => {
                 tracing::warn!(error = %e, "Could not store imported credentials");
-                crate::toast::show_toast_on_window(
+                // Data-loss risk: the passwords now exist only in the import
+                // file, so this is a dialog the user acknowledges, not a toast
+                // that can be missed (gnome-hig.md, error feedback).
+                alert::show_error(
                     &window,
-                    &i18n("Could not store imported credentials in the secret backend"),
-                    crate::toast::ToastType::Error,
+                    &i18n("Passwords Not Saved"),
+                    &i18n_f(
+                        "The connections were imported, but their passwords could not be stored in the secret backend: {}. Check the backend in Settings, then delete the imported connections and import the file again.",
+                        &[&e],
+                    ),
                 );
             }
         },

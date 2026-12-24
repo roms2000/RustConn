@@ -141,6 +141,21 @@ pub trait SecretBackend: Send + Sync {
         self.retrieve(identity.key).await
     }
 
+    /// Whether a password is saved under `connection_id`, found without
+    /// reading it.
+    ///
+    /// It is for showing whether a password is saved, so it must never unlock
+    /// anything or ask the user: a backend that can only tell by reading the
+    /// secret, or by unlocking a vault, answers `Ok(None)` ("cannot tell
+    /// without reading"), which is the default.
+    ///
+    /// # Errors
+    /// Returns `SecretError` if the backend could not be asked.
+    async fn has_password(&self, connection_id: &str) -> SecretResult<Option<bool>> {
+        let _ = connection_id;
+        Ok(None)
+    }
+
     /// Delete credentials for a connection
     ///
     /// # Arguments
@@ -234,6 +249,54 @@ pub trait SecretBackend: Send + Sync {
     fn searches_from_root(&self) -> bool {
         false
     }
+
+    /// Whether this backend can list the login entries of its vault
+    /// ([`Self::list_login_entries`]): the external vaults can, the stores
+    /// `RustConn` keeps for itself cannot.
+    fn lists_entries(&self) -> bool {
+        false
+    }
+
+    /// The login entries of the vault, sorted by title, without passwords.
+    ///
+    /// # Errors
+    /// [`SecretError::BackendUnavailable`](crate::error::SecretError::BackendUnavailable) when the backend does not list
+    /// entries ([`Self::lists_entries`]); otherwise when the vault is locked or
+    /// cannot be read.
+    async fn list_login_entries(&self) -> SecretResult<Vec<super::VaultEntrySummary>> {
+        Err(crate::error::SecretError::BackendUnavailable(format!(
+            "{} does not list its entries",
+            self.display_name()
+        )))
+    }
+
+    /// The username and URL of `entry`, for filling a new connection in.
+    ///
+    /// The default returns what the listing carried; a backend whose listing
+    /// leaves them out reads them here. Never reads the password.
+    ///
+    /// # Errors
+    /// When the entry cannot be read.
+    async fn entry_details(
+        &self,
+        entry: &super::VaultEntrySummary,
+    ) -> SecretResult<super::EntryDetails> {
+        Ok(entry.details())
+    }
+
+    /// The credentials of the entry `id` (from [`Self::list_login_entries`]);
+    /// `None` when it no longer exists.
+    ///
+    /// # Errors
+    /// [`SecretError::BackendUnavailable`](crate::error::SecretError::BackendUnavailable) when the backend does not list
+    /// entries; otherwise when the vault is locked or cannot be read.
+    async fn retrieve_entry(&self, id: &str) -> SecretResult<Option<Credentials>> {
+        let _ = id;
+        Err(crate::error::SecretError::BackendUnavailable(format!(
+            "{} does not list its entries",
+            self.display_name()
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -317,6 +380,15 @@ mod capability_tests {
         assert!(!b.is_read_only());
         assert!(!b.searches_from_root());
         assert!(b.ensure_writable().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_cannot_tell_without_reading_says_so() {
+        let backend = FakeBackend {
+            read_only: false,
+            root_search: false,
+        };
+        assert_eq!(backend.has_password("key").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -302,8 +302,9 @@ pub fn setup_list_item(
 
     // Notes badge shown when the connection has a description; the actual
     // text is exposed via the icon tooltip (RDM users asked for a visible
-    // indicator that documentation exists without opening each entry).
-    let note_icon = Image::from_icon_name("document-edit-symbolic");
+    // indicator that documentation exists without opening each entry). A plain
+    // document, not a pencil: a pencil reads as an edit button (#572).
+    let note_icon = Image::from_icon_name("text-x-generic-symbolic");
     note_icon.set_pixel_size(12);
     note_icon.set_visible(false);
     note_icon.add_css_class("note-icon");
@@ -423,7 +424,6 @@ pub fn setup_list_item(
         {
             // Remove all drop-related CSS classes
             list_view.remove_css_class("drop-active");
-            list_view.remove_css_class("drop-into-group");
             // Also hide the drop indicator, which clears the `.drop-target-*`
             // highlight band set on the target row during motion. `drag-end`
             // fires for every drag end (drop, cancel, and the "dropping on

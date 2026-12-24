@@ -970,14 +970,47 @@ impl Default for ElevatedCredentials {
 const PASSWORD_WORDS: &str =
     "password|mot de passe|passwort|contraseña|senha|wachtwoord|пароль|hasło|heslo";
 
+/// The word for "password" in PAM's `Password: ` prompt in further languages
+/// sudo-rs is translated into (ro, bg, ka, zh_CN), accepted after a `[sudo…]`
+/// or `[su: …]` tag only.
+// ponytail: kept out of the bare su pattern, which has no tag to show what is
+// asking, so each word added there widens which program's bare prompt gets the
+// elevated password; zh_CN util-linux su (`密码： `) needs a custom prompt.
+// Merge into PASSWORD_WORDS, and accept U+FF1A there, if the bare form should
+// answer them too.
+const TAGGED_ONLY_PASSWORD_WORDS: &str = "parola|парола|პაროლი|密码";
+
+/// A sudo-rs prompt: the tag `tag` (a regex) in brackets, then the word for
+/// "password" and a colon, `:` or the full-width U+FF1A.
+fn tagged_prompt_pattern(tag: &str) -> String {
+    format!(
+        r"^\[{tag}\] (?i:{PASSWORD_WORDS}|{TAGGED_ONLY_PASSWORD_WORDS})\b[^:]*[:\x{{FF1A}}]\s*$"
+    )
+}
+
 impl ElevatedCredentials {
     /// The pattern for a `sudo` password prompt in any of those languages.
     ///
     /// The `[sudo]` tag is never translated; the words after it are
     /// (`[sudo] Mot de passe de user :`, `[sudo] Passwort für user:`). It must start
     /// with the word for "password", and may carry a space before the colon.
+    ///
+    /// sudo-rs, the default `sudo` from Ubuntu 25.10, writes a context in the
+    /// tag: `[sudo: authenticate] Password: `. The context is translated
+    /// (`[sudo: authentifizieren]`, `[sudo: 验证]`), so it may be letters of any
+    /// script and spaces; the same word is required after the tag. Chinese PAM
+    /// ends the prompt with the full-width colon U+FF1A (`密码： `), which is
+    /// accepted in place of `:`.
     pub(crate) fn sudo_prompt_pattern() -> String {
-        format!(r"^\[sudo\] (?i:{PASSWORD_WORDS})\b[^:]*:\s*$")
+        tagged_prompt_pattern(r"sudo(?:: [\p{L} ]+)?")
+    }
+
+    /// The pattern for the password prompt of sudo-rs's `su`, which writes it
+    /// the way sudo-rs's `sudo` does: `[su: authenticate] Password: `, the
+    /// context translated (`[su: 验证] 密码： `). The context is required, as
+    /// no `su` prints a bare `[su]` tag.
+    fn su_rs_prompt_pattern() -> String {
+        tagged_prompt_pattern(r"su: [\p{L} ]+")
     }
     /// Returns the default privilege-escalation prompt patterns.
     ///
@@ -991,6 +1024,8 @@ impl ElevatedCredentials {
             // `user@host's password:` does not match. French typography puts a
             // space before the colon, hence `\s*:`.
             format!(r"^(?i:{PASSWORD_WORDS})\s*:\s*$"),
+            // su from sudo-rs prints `[su: authenticate] Password: `.
+            Self::su_rs_prompt_pattern(),
             // doas prints `doas (user@host) password:`.
             r"^doas \([^)]+\) password:\s*$".to_string(),
             // Cisco-style enable prompt on network equipment.
@@ -3202,6 +3237,77 @@ impl VncClientMode {
     }
 }
 
+/// What an embedded VNC viewer asks the server's desktop size to be.
+///
+/// Only the embedded client reads it; an external viewer sizes itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VncDesktopSize {
+    /// The viewer's size on connect and after every resize. Also the mode of a
+    /// stored profile that has no `desktop_size` field.
+    #[default]
+    FitWindow,
+    /// [`VncConfig::resolution`], requested once on connect.
+    Fixed,
+    /// Never asked: the desktop keeps the size the server gives it.
+    Server,
+}
+
+impl VncDesktopSize {
+    /// Returns all modes, in dropdown order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::FitWindow, Self::Fixed, Self::Server]
+    }
+
+    /// Returns the untranslated display name for this mode.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::FitWindow => "Fit to window",
+            Self::Fixed => "Fixed size",
+            Self::Server => "Server size",
+        }
+    }
+
+    /// Returns the dropdown index for this mode.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        match self {
+            Self::FitWindow => 0,
+            Self::Fixed => 1,
+            Self::Server => 2,
+        }
+    }
+
+    /// Creates a mode from a dropdown index.
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::Fixed,
+            2 => Self::Server,
+            _ => Self::FitWindow,
+        }
+    }
+
+    /// Parses the `rustconn-cli` spelling (`fit-window`, `fixed`, `server`).
+    #[must_use]
+    pub fn from_cli_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fit-window" | "fit_window" => Some(Self::FitWindow),
+            "fixed" => Some(Self::Fixed),
+            "server" => Some(Self::Server),
+            _ => None,
+        }
+    }
+
+    /// Whether the mode reads [`VncConfig::resolution`].
+    #[must_use]
+    pub const fn uses_stored_resolution(self) -> bool {
+        matches!(self, Self::Fixed)
+    }
+}
+
 /// VNC protocol configuration
 // Allow 4 bools - these are distinct VNC connection options
 #[expect(
@@ -3275,6 +3381,14 @@ pub struct VncConfig {
     /// Only applies to Embedded mode; External viewers handle their own sockets.
     #[serde(default)]
     pub mptcp: bool,
+
+    /// How the embedded viewer sizes the server's desktop.
+    #[serde(default)]
+    pub desktop_size: VncDesktopSize,
+    /// The size requested under [`VncDesktopSize::Fixed`]; `None` until the user
+    /// picks one, the rule [`RdpConfig::resolution`] follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<Resolution>,
 }
 
 /// Written out by hand rather than derived, for the reason given on
@@ -3300,6 +3414,8 @@ impl Default for VncConfig {
             jump_host_id: None,
             accept_certificate: false,
             mptcp: false,
+            desktop_size: VncDesktopSize::default(),
+            resolution: None,
         }
     }
 }
@@ -3944,6 +4060,7 @@ impl ZeroTrustProviderConfig {
         match provider {
             ZeroTrustProvider::Generic => Self::Generic(GenericZeroTrustConfig {
                 command_template: command.unwrap_or_default().to_string(),
+                keep_shell_open: false,
             }),
             ZeroTrustProvider::AwsSsm => Self::AwsSsm(AwsSsmConfig {
                 target: field1.unwrap_or_default().to_string(),
@@ -3990,6 +4107,7 @@ impl ZeroTrustProviderConfig {
                 // OCI Bastion not in wizard (too many fields) — use Generic fallback
                 Self::Generic(GenericZeroTrustConfig {
                     command_template: command.unwrap_or_default().to_string(),
+                    keep_shell_open: false,
                 })
             }
         }
@@ -4144,6 +4262,12 @@ pub struct GenericZeroTrustConfig {
     /// Not processed for RustConn placeholders (`{host}`, `{user}`, `{port}`);
     /// shell syntax (variables, pipes, quoting) applies as-is.
     pub command_template: String,
+    /// Run the command in a local shell that stays open once the command has
+    /// finished, so the user can keep working in the tab (one-shot commands
+    /// such as `aws sso login`). Off by default, which ends the tab with the
+    /// command; older configurations without the field read as off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_shell_open: bool,
 }
 
 /// Default shell for Kubernetes connections
@@ -4371,12 +4495,32 @@ mod zerotrust_tests {
     }
 
     #[test]
+    fn generic_keep_shell_open_is_backward_compatible() {
+        let old: GenericZeroTrustConfig =
+            serde_json::from_str(r#"{"command_template":"az login"}"#).expect("old config");
+        assert!(!old.keep_shell_open);
+        assert!(
+            !serde_json::to_string(&old)
+                .expect("ser")
+                .contains("keep_shell")
+        );
+        let on = GenericZeroTrustConfig {
+            command_template: "az login".into(),
+            keep_shell_open: true,
+        };
+        let back: GenericZeroTrustConfig =
+            serde_json::from_str(&serde_json::to_string(&on).expect("ser")).expect("de");
+        assert_eq!(back, on);
+    }
+
+    #[test]
     fn test_generic_build_command() {
         let config = ZeroTrustConfig {
             provider: ZeroTrustProvider::Generic,
             provider_config: ZeroTrustProviderConfig::Generic(GenericZeroTrustConfig {
                 command_template: "ssh -o ProxyCommand='nc -x proxy:1080 %h %p' user@host"
                     .to_string(),
+                keep_shell_open: false,
             }),
             custom_args: vec![],
         };
@@ -5936,5 +6080,66 @@ mod keep_alive_default_tests {
         }
         // An out-of-range index falls back to Auto, never panics.
         assert_eq!(RdpServerOs::from_index(99), RdpServerOs::Auto);
+    }
+
+    #[test]
+    fn a_vnc_profile_without_the_size_fields_fits_the_window() {
+        // Q4: stored profiles, including `scaling = false` ones, get FitWindow.
+        let config: VncConfig = toml::from_str("scaling = false\n").expect("old profile loads");
+        assert_eq!(config.desktop_size, VncDesktopSize::FitWindow);
+        assert_eq!(config.resolution, None);
+        assert!(!config.scaling);
+        assert_eq!(VncConfig::default().desktop_size, VncDesktopSize::FitWindow);
+    }
+
+    #[test]
+    fn vnc_desktop_size_round_trips_through_toml_and_json() {
+        let config = VncConfig {
+            desktop_size: VncDesktopSize::Fixed,
+            resolution: Some(Resolution::new(720, 1280)),
+            ..VncConfig::default()
+        };
+        let toml_text = toml::to_string(&config).expect("serializes");
+        assert!(
+            toml_text.contains("desktop_size = \"fixed\""),
+            "{toml_text}"
+        );
+        let from_toml: VncConfig = toml::from_str(&toml_text).expect("round-trips");
+        assert_eq!(from_toml, config);
+        let json = serde_json::to_string(&config).expect("serializes");
+        let from_json: VncConfig = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(from_json, config);
+    }
+
+    #[test]
+    fn vnc_desktop_size_index_and_cli_name_round_trip() {
+        for mode in VncDesktopSize::all() {
+            assert_eq!(VncDesktopSize::from_index(mode.index()), *mode);
+        }
+        assert_eq!(VncDesktopSize::from_index(99), VncDesktopSize::FitWindow);
+        assert_eq!(
+            VncDesktopSize::from_cli_name("Fit-Window"),
+            Some(VncDesktopSize::FitWindow)
+        );
+        assert_eq!(
+            VncDesktopSize::from_cli_name("fixed"),
+            Some(VncDesktopSize::Fixed)
+        );
+        assert_eq!(
+            VncDesktopSize::from_cli_name("server"),
+            Some(VncDesktopSize::Server)
+        );
+        assert_eq!(VncDesktopSize::from_cli_name("huge"), None);
+    }
+
+    /// `i18n(display_name())` cannot be followed by xgettext; the labels are
+    /// extracted from `rustconn/src/i18n_markers.rs`, so they must not drift.
+    #[test]
+    fn vnc_desktop_size_labels_are_stable() {
+        let labels: Vec<_> = VncDesktopSize::all()
+            .iter()
+            .map(|mode| mode.display_name())
+            .collect();
+        assert_eq!(labels, ["Fit to window", "Fixed size", "Server size"]);
     }
 }

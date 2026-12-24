@@ -6,6 +6,26 @@
 use gtk4::gdk;
 use gtk4::prelude::DisplayExtManual;
 
+/// The text a boxed list shows while it has no rows.
+///
+/// A bare `Label` as a `ListBox` placeholder has no padding, so an empty
+/// boxed list rendered as a strip barely taller than its text, with the
+/// list's rounded corners pressed against it. This gives it the padding of a
+/// row and the dimmed colour of secondary text.
+#[must_use]
+pub fn empty_list_placeholder(text: &str) -> gtk4::Label {
+    gtk4::Label::builder()
+        .label(text)
+        .css_classes(["dim-label"])
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build()
+}
+
 /// Theme-aware colors for a cairo-drawn placeholder/status surface.
 ///
 /// The embedded RDP/VNC viewers paint their "no video yet" status screens
@@ -21,11 +41,18 @@ use gtk4::prelude::DisplayExtManual;
 /// `((bg_r, bg_g, bg_b), (fg_r, fg_g, fg_b))` in cairo's 0.0–1.0 range.
 #[must_use]
 pub fn placeholder_surface_colors() -> ((f64, f64, f64), (f64, f64, f64)) {
-    let dark = libadwaita::StyleManager::default().is_dark();
-    if dark {
-        ((0.12, 0.12, 0.14), (0.90, 0.90, 0.90))
-    } else {
-        ((0.95, 0.95, 0.96), (0.18, 0.18, 0.20))
+    let style = libadwaita::StyleManager::default();
+    placeholder_palette(style.is_dark(), style.is_high_contrast())
+}
+
+/// Pure palette behind [`placeholder_surface_colors`]: high contrast uses
+/// pure black or white so the text keeps the maximum contrast ratio.
+fn placeholder_palette(dark: bool, high_contrast: bool) -> ((f64, f64, f64), (f64, f64, f64)) {
+    match (dark, high_contrast) {
+        (true, true) => ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+        (false, true) => ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0)),
+        (true, false) => ((0.12, 0.12, 0.14), (0.90, 0.90, 0.90)),
+        (false, false) => ((0.95, 0.95, 0.96), (0.18, 0.18, 0.20)),
     }
 }
 
@@ -165,6 +192,9 @@ pub fn extract_variables(template: &str) -> Vec<String> {
 /// This is the standard pattern for running blocking operations (like KeePass access,
 /// file I/O, or network requests) without freezing the GTK UI.
 ///
+/// If `operation` panics, `callback` is not called: the panic is logged and the
+/// active window shows an error toast.
+///
 /// # Type Parameters
 ///
 /// * `T` - The result type from the operation (must be `Send + 'static`)
@@ -201,20 +231,32 @@ where
     C: FnOnce(T) + 'static,
 {
     // A oneshot future instead of a 16 ms polling timer: the main loop wakes
-    // only when the worker finishes. shortcut: if the worker panics the
-    // callback is not called (its signature takes `T`, not `Option<T>`), same as
-    // before; upgrade by moving callers to `spawn_blocking_with_timeout`.
+    // only when the worker finishes.
+    // ponytail: a panicking worker still never calls `callback` (it takes `T`,
+    // not a `Result`), so a caller waiting on it keeps its waiting state; the
+    // user gets an error toast instead of silence. Upgrade: a variant that hands
+    // the callback `Result<T, WorkerPanicked>`, so callers can recover.
     let (tx, rx) = tokio::sync::oneshot::channel();
 
     std::thread::spawn(move || {
-        let _ = tx.send(operation());
+        // The panic hook has already reported the panic (a crash log and a log
+        // line) by the time this returns, so the payload is not kept.
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            operation,
+        )));
     });
 
     gtk4::glib::spawn_future_local(async move {
-        if let Ok(result) = rx.await {
+        // `Ok(Err(_))` is a caught panic. `Err(_)` (the worker ended without
+        // sending) cannot happen while `catch_unwind` catches every panic, and
+        // is treated the same way.
+        if let Ok(Ok(result)) = rx.await {
             callback(result);
         } else {
-            tracing::warn!("Background operation ended without a result (panic?)");
+            tracing::error!("Background operation panicked; its result is lost");
+            crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n(
+                "An internal error interrupted the operation",
+            ));
         }
     });
 }
@@ -533,6 +575,25 @@ fn macos_keycode_to_latin(keycode: u32) -> Option<gdk::Key> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholder_palette_high_contrast_is_black_and_white() {
+        assert_eq!(
+            super::placeholder_palette(true, true),
+            ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+        );
+        assert_eq!(
+            super::placeholder_palette(false, true),
+            ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn placeholder_palette_normal_keeps_light_dark_split() {
+        let (dark_bg, _) = super::placeholder_palette(true, false);
+        let (light_bg, _) = super::placeholder_palette(false, false);
+        assert!(dark_bg.0 < light_bg.0);
+    }
+
     use super::*;
 
     #[test]
@@ -644,6 +705,48 @@ mod tests {
             );
             run_until(&ctx, &done);
             assert!(done.get() && got.get().is_none());
+        })
+        .expect("set thread-default context");
+    }
+
+    /// Sets its flag when dropped. A callback that owns one shows when the
+    /// main-loop future has let go of it, whether the callback ran or not.
+    struct SetOnDrop(std::rc::Rc<std::cell::Cell<bool>>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    /// Runs `operation` through `spawn_blocking_with_callback` on `ctx`. Returns
+    /// how often the callback ran, and whether the main-loop future finished
+    /// (dropped the callback) before `run_until`'s deadline.
+    fn callback_calls(
+        ctx: &gtk4::glib::MainContext,
+        operation: impl FnOnce() -> i32 + Send + 'static,
+    ) -> (u32, bool) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (counter, guard) = (calls.clone(), SetOnDrop(finished.clone()));
+        spawn_blocking_with_callback(operation, move |_: i32| {
+            counter.set(counter.get() + 1);
+            drop(guard);
+        });
+        run_until(ctx, &finished);
+        (calls.get(), finished.get())
+    }
+
+    #[test]
+    fn spawn_blocking_with_callback_calls_back_once_or_not_at_all() {
+        let ctx = gtk4::glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            assert_eq!(callback_calls(&ctx, || 42), (1, true));
+            // A panic drops the callback without calling it. The branch that
+            // does so also shows the error toast, which finds no application
+            // here and only logs.
+            let panicking = || -> i32 { panic!("worker panic (expected in test)") };
+            assert_eq!(callback_calls(&ctx, panicking), (0, true));
         })
         .expect("set thread-default context");
     }

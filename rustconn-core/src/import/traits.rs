@@ -147,6 +147,18 @@ pub enum ImportWarning {
         /// Name of the imported connection.
         connection_name: String,
     },
+    /// A saved password looked encrypted but did not decrypt, so it was left
+    /// out rather than stored as the password.
+    PasswordNotDecrypted {
+        /// Name of the imported connection.
+        connection_name: String,
+    },
+    /// The saved password is a placeholder (such as `<<KEYCHAIN>>`) standing
+    /// for a password kept outside the file, so there was nothing to import.
+    PasswordNotInConfig {
+        /// Name of the imported connection.
+        connection_name: String,
+    },
     /// An imported connection has no name. It was kept as it is.
     ConnectionNameEmpty {
         /// 1-based position of the connection in the import.
@@ -218,6 +230,12 @@ impl ImportWarning {
             Self::VariablesNotImported { .. } => {
                 "{} variable(s) skipped (not supported in batch import)"
             }
+            Self::PasswordNotDecrypted { .. } => {
+                "Connection '{}': its saved password could not be decrypted, so it was not imported. The connection asks for a password on connect."
+            }
+            Self::PasswordNotInConfig { .. } => {
+                "Connection '{}': Ásbrú does not keep its password in its config file, so it was not imported. The connection asks for a password on connect."
+            }
             Self::FtpImportedAsSftp { .. } => {
                 "Connection '{}' was an FTP session, imported as SFTP — RustConn has no FTP client. Check the port (SFTP uses 22), the credentials and whether the server speaks SFTP before connecting."
             }
@@ -274,6 +292,8 @@ impl ImportWarning {
             | Self::ClustersNotImported { count }
             | Self::VariablesNotImported { count } => vec![count.to_string()],
             Self::FtpImportedAsSftp { connection_name }
+            | Self::PasswordNotDecrypted { connection_name }
+            | Self::PasswordNotInConfig { connection_name }
             | Self::ConnectionHostEmpty { connection_name }
             | Self::ConnectionPortZero { connection_name }
             | Self::JumpHostMissing { connection_name }
@@ -288,16 +308,13 @@ impl ImportWarning {
 impl fmt::Display for ImportWarning {
     /// Renders the untranslated English message.
     ///
-    /// Placeholder substitution matches the GUI's `i18n_f` exactly, so a
-    /// warning reads the same in a log as it does in the dialog.
+    /// Placeholders are filled by [`crate::placeholders::fill`], the function the
+    /// GUI's `i18n_f` uses, so a warning reads the same in a log as it does in
+    /// the dialog.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut rendered = self.message().to_string();
-        for argument in self.arguments() {
-            if let Some(position) = rendered.find("{}") {
-                rendered.replace_range(position..position + 2, &argument);
-            }
-        }
-        f.write_str(&rendered)
+        let arguments = self.arguments();
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        f.write_str(&crate::placeholders::fill(self.message(), &arguments))
     }
 }
 

@@ -11,14 +11,16 @@ use crate::commands::add::{
     parse_shared_folder, parse_spice_image_compression, resolve_fallback_jump_hosts,
 };
 use crate::error::CliError;
-use crate::util::{create_config_manager, find_connection};
+use crate::util::{Loaded, connections_to_edit, create_config_manager, find_connection};
 
 /// The result of resolving `--group` on an update: whether the group was newly
 /// created (and so the group list needs saving), its resolved name and ID. Keeps
 /// the `--group` branch out of a tuple that would trip `clippy::type_complexity`.
 struct GroupResolution {
-    /// The updated group list to persist — `Some` only when a group was created.
-    groups: Option<Vec<rustconn_core::models::ConnectionGroup>>,
+    /// The group list after the lookup, with a created group appended.
+    groups: Vec<rustconn_core::models::ConnectionGroup>,
+    /// The group list as loaded, to save `groups` with.
+    loaded: Loaded<rustconn_core::models::ConnectionGroup>,
     resolved_name: String,
     group_id: uuid::Uuid,
     created: bool,
@@ -157,6 +159,7 @@ pub(super) struct UpdateParams<'a> {
     pub boundary_target: Option<&'a str>,
     pub boundary_addr: Option<&'a str>,
     pub custom_command: Option<&'a str>,
+    pub keep_shell: Option<bool>,
     pub jump_host: Option<&'a str>,
     pub fallback_jump_hosts: &'a [String],
     pub clear_fallback_jump_hosts: bool,
@@ -196,6 +199,7 @@ pub(super) struct UpdateParams<'a> {
     pub kdc_address: Option<&'a str>,
     pub rdp_dynamic_resolution: Option<bool>,
     pub rdp_smart_sizing: Option<bool>,
+    pub rdp_view_only: Option<bool>,
     pub keyboard_layout: Option<u32>,
     pub audio_redirect: Option<bool>,
     pub audio_mode: Option<&'a str>,
@@ -213,6 +217,8 @@ pub(super) struct UpdateParams<'a> {
     pub vnc_toolbar: Option<bool>,
     pub vnc_custom_arg: &'a [String],
     pub vnc_viewer: Option<&'a str>,
+    pub vnc_desktop_size: Option<&'a str>,
+    pub vnc_resolution: Option<&'a str>,
     // SPICE
     pub spice_tls: Option<bool>,
     pub spice_ca_cert: Option<&'a str>,
@@ -289,9 +295,7 @@ pub(super) fn cmd_update(
 ) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = connections_to_edit(&config_manager)?;
 
     let old_conns = connections.clone();
     let old_groups = config_manager
@@ -539,6 +543,9 @@ pub(super) fn cmd_update(
                 if let Some(cmd) = params.custom_command {
                     cfg.command_template = cmd.to_string();
                 }
+                if let Some(keep) = params.keep_shell {
+                    cfg.keep_shell_open = keep;
+                }
             }
         }
     }
@@ -697,6 +704,7 @@ pub(super) fn cmd_update(
         || params.kdc_address.is_some()
         || params.rdp_dynamic_resolution.is_some()
         || params.rdp_smart_sizing.is_some()
+        || params.rdp_view_only.is_some()
         || params.rdp_freerdp_client.is_some()
         || params.keyboard_layout.is_some()
         || params.audio_redirect.is_some()
@@ -801,6 +809,11 @@ pub(super) fn cmd_update(
         connection,
         params.rdp_display_mode,
         params.rdp_resolution,
+    )?;
+    crate::commands::add::apply_vnc_size_options(
+        connection,
+        params.vnc_desktop_size,
+        params.vnc_resolution,
     )?;
 
     // Apply Web-specific settings
@@ -920,6 +933,7 @@ pub(super) fn cmd_update(
     }
 
     if let Some(icon) = params.icon {
+        crate::util::check_icon(icon)?;
         connection.icon = Some(icon.to_string());
     }
 
@@ -994,9 +1008,7 @@ pub(super) fn cmd_update(
     // resolved name and ID, so a typo does not silently move the connection
     // into a new near-identical group (matching `add --group`).
     let group_outcome = if let Some(group_name) = params.group {
-        let mut groups = config_manager
-            .load_groups()
-            .map_err(|e| CliError::Config(format!("Failed to load groups: {e}")))?;
+        let (mut groups, loaded_groups) = crate::util::groups_to_edit(&config_manager)?;
         let groups_before = groups.len();
         let group_id = crate::util::find_or_create_group_id(&mut groups, group_name)?;
         connection.group_id = Some(group_id);
@@ -1006,7 +1018,8 @@ pub(super) fn cmd_update(
             .find(|g| g.id == group_id)
             .map_or_else(|| group_name.to_string(), |g| g.name.clone());
         Some(GroupResolution {
-            groups: created.then_some(groups),
+            groups,
+            loaded: loaded_groups,
             resolved_name,
             group_id,
             created,
@@ -1034,30 +1047,28 @@ pub(super) fn cmd_update(
         )
     });
 
-    if let Some(outcome) = &group_outcome
-        && let Some(groups) = &outcome.groups
-    {
-        config_manager
-            .save_groups(groups)
-            .map_err(|e| CliError::Config(format!("Failed to save groups: {e}")))?;
-        println!(
-            "Created group '{}' with ID {}",
-            outcome.resolved_name, outcome.group_id
-        );
-    }
+    // Writes the groups only when a group was created.
+    let new_groups = match group_outcome {
+        Some(outcome) => {
+            outcome.loaded.save(&config_manager, &outcome.groups)?;
+            if outcome.created {
+                println!(
+                    "Created group '{}' with ID {}",
+                    outcome.resolved_name, outcome.group_id
+                );
+            }
+            outcome.groups
+        }
+        None => old_groups.clone(),
+    };
 
-    config_manager
-        .save_connections(&connections)
-        .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+    loaded.save(&config_manager, &connections)?;
 
     println!(
         "Updated connection '{name}' (ID: {id}){}",
         group_feedback.as_deref().unwrap_or("")
     );
 
-    let new_groups = group_outcome
-        .and_then(|o| o.groups)
-        .unwrap_or_else(|| old_groups.clone());
     super::credential_move::migrate_credentials_after_edit(
         config_path,
         &old_conns,
@@ -1174,6 +1185,9 @@ fn apply_rdp_fields_update(
     }
     if let Some(value) = params.rdp_smart_sizing {
         cfg.smart_sizing = value;
+    }
+    if let Some(value) = params.rdp_view_only {
+        cfg.view_only = value;
     }
     if let Some(client) = params.rdp_freerdp_client {
         cfg.freerdp_client_override = if client.is_empty() {

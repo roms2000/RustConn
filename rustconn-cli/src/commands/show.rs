@@ -32,10 +32,17 @@ pub(super) fn cmd_show(
 
     let connection = find_connection(&connections, name)?;
 
+    let backend = crate::util::backend_profile_label(&config_manager, chosen_backend(connection));
     match format {
-        OutputFormat::Json => print_json(connection, &connections, &groups),
+        OutputFormat::Json => {
+            let json = connection_json(connection, &connections, &groups, backend.as_deref())?;
+            let text = serde_json::to_string_pretty(&json)
+                .map_err(|e| CliError::Config(format!("JSON serialization failed: {e}")))?;
+            println!("{text}");
+            Ok(())
+        }
         OutputFormat::Csv => print_csv(connection),
-        OutputFormat::Table => print_table(connection, &connections),
+        OutputFormat::Table => print_table(connection, &connections, backend.as_deref()),
     }
 }
 
@@ -113,17 +120,22 @@ fn protocol_setting_rows(settings: &serde_json::Value) -> Vec<(String, String)> 
     rows
 }
 
-/// Build a full JSON representation of a connection (without secrets).
+/// A full JSON representation of a connection (without secrets), as `show
+/// --format json` prints.
+///
+/// # Errors
+/// Returns [`CliError::Config`] if the protocol settings cannot be serialized.
 #[expect(
     clippy::too_many_lines,
     reason = "JSON output documents every persisted Connection field; \
               splitting wouldn't reduce surface area"
 )]
-fn print_json(
+pub(super) fn connection_json(
     connection: &Connection,
     connections: &[Connection],
     groups: &[rustconn_core::models::ConnectionGroup],
-) -> Result<(), CliError> {
+    backend: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
     let group_name = connection
         .group_id
         .and_then(|gid| groups.iter().find(|g| g.id == gid).map(|g| g.name.clone()));
@@ -153,6 +165,14 @@ fn print_json(
         "last_connected": connection.last_connected.map(|t| t.to_rfc3339()),
         "password_source": format!("{:?}", connection.password_source),
         "kdbx_path": connection.kdbx_path_override.as_ref().map(|p| p.display().to_string()),
+        "secret_backend": chosen_backend(connection).map(|id| serde_json::json!({
+            "id": id.to_string(),
+            "name": backend,
+        })),
+        "vault_entry": connection.chosen_vault_entry().map(|entry| serde_json::json!({
+            "id": entry.id,
+            "name": entry.name,
+        })),
         "domain": connection.domain,
         "window_mode": format!("{:?}", connection.window_mode),
         "skip_port_check": connection.skip_port_check,
@@ -488,10 +508,7 @@ fn print_json(
         }
     }
 
-    let json = serde_json::to_string_pretty(&obj)
-        .map_err(|e| CliError::Config(format!("JSON serialization failed: {e}")))?;
-    println!("{json}");
-    Ok(())
+    Ok(obj)
 }
 
 /// Print connection details as CSV (key,value pairs).
@@ -540,7 +557,11 @@ fn print_csv(connection: &Connection) -> Result<(), CliError> {
     reason = "table output enumerates every persisted Connection field with a label; \
               splitting per protocol only fragments the linear render"
 )]
-fn print_table(connection: &Connection, connections: &[Connection]) -> Result<(), CliError> {
+fn print_table(
+    connection: &Connection,
+    connections: &[Connection],
+    backend: Option<&str>,
+) -> Result<(), CliError> {
     let resolve_jump = |jump_id: uuid::Uuid| -> String {
         connections
             .iter()
@@ -570,6 +591,12 @@ fn print_table(connection: &Connection, connections: &[Connection]) -> Result<()
     }
     if let Some(ref kdbx) = connection.kdbx_path_override {
         println!("  KeePass:  {}", kdbx.display());
+    }
+    if let Some(backend) = backend {
+        println!("  Backend:  {backend}");
+    }
+    if let Some(entry) = connection.chosen_vault_entry() {
+        println!("  Vault entry: {} (read by RustConn only)", entry.name);
     }
 
     if !connection.tags.is_empty() {
@@ -831,4 +858,116 @@ fn print_table(connection: &Connection, connections: &[Connection]) -> Result<()
     }
 
     Ok(())
+}
+
+/// The backend profile the connection chooses: none while its "Use a
+/// Different Backend" switch is off, when the choice is kept but not used.
+fn chosen_backend(connection: &rustconn_core::models::Connection) -> Option<uuid::Uuid> {
+    connection
+        .secret_backend
+        .filter(|_| !connection.secret_backend_off)
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use rustconn_core::models::Connection;
+
+    use super::connection_json;
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The documented `show --format json` schema (docs/CLI_REFERENCE.md,
+    /// "JSON schema"): these keys are always present, and unset values are
+    /// `null`. A change here is a change to what wrappers rely on.
+    #[test]
+    fn show_json_always_has_the_documented_base_keys() {
+        let conn = Connection::new_ssh("web1".into(), "192.0.2.5".into(), 22);
+        let json = connection_json(&conn, std::slice::from_ref(&conn), &[], None).expect("json");
+        let expected = [
+            "created_at",
+            "description",
+            "domain",
+            "group_id",
+            "group_name",
+            "host",
+            "icon",
+            "id",
+            "is_dynamic",
+            "is_pinned",
+            "kdbx_path",
+            "last_connected",
+            "name",
+            "offer_as_jump_host",
+            "password_source",
+            "port",
+            "protocol",
+            "protocol_config",
+            "secret_backend",
+            "session_recording_enabled",
+            "skip_port_check",
+            "tags",
+            "updated_at",
+            "username",
+            "vault_entry",
+            "window_mode",
+        ];
+        let got = keys(&json);
+        // SSH adds `auth_method` (and, when set, key_path, proxy_jump, ...).
+        for key in expected {
+            assert!(got.contains(&key), "missing {key}: {got:?}");
+        }
+        assert_eq!(got.len(), expected.len() + 1, "{got:?}");
+        assert!(got.contains(&"auth_method"));
+        assert_eq!(json["protocol"], "ssh");
+        assert_eq!(json["port"], 22);
+        assert!(json["username"].is_null());
+        assert!(json["tags"].is_array());
+        assert!(json["is_pinned"].is_boolean());
+        assert!(json["secret_backend"].is_null());
+        assert!(json["vault_entry"].is_null());
+    }
+
+    /// `secret_backend` and `vault_entry` are `{"id", "name"}` objects when set;
+    /// a backend whose switch is off is not reported.
+    #[test]
+    fn show_json_reports_the_backend_and_the_vault_entry() {
+        let mut conn = Connection::new_ssh("web1".into(), "192.0.2.5".into(), 22);
+        let profile = uuid::Uuid::new_v4();
+        conn.secret_backend = Some(profile);
+        conn.vault_entry = Some(rustconn_core::models::VaultEntryRef {
+            id: "4f1c2e0a".into(),
+            name: "Database".into(),
+        });
+        let json =
+            connection_json(&conn, std::slice::from_ref(&conn), &[], Some("Work")).expect("json");
+        assert_eq!(json["secret_backend"]["id"], profile.to_string());
+        assert_eq!(json["secret_backend"]["name"], "Work");
+        assert_eq!(json["vault_entry"]["id"], "4f1c2e0a");
+        assert_eq!(json["vault_entry"]["name"], "Database");
+
+        conn.secret_backend_off = true;
+        let json = connection_json(&conn, std::slice::from_ref(&conn), &[], None).expect("json");
+        assert!(json["secret_backend"].is_null());
+    }
+
+    /// No secret ever appears in the `show` document.
+    #[test]
+    fn show_json_has_no_password_field() {
+        let conn = Connection::new_ssh("web1".into(), "192.0.2.5".into(), 22);
+        let json = connection_json(&conn, std::slice::from_ref(&conn), &[], None).expect("json");
+        assert!(
+            keys(&json)
+                .iter()
+                .all(|k| !k.contains("password") || *k == "password_source")
+        );
+    }
 }

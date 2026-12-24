@@ -31,6 +31,9 @@ extend-exclude = [
     # Vendor names carry upstream spellings and abbreviations that are not
     # ours to correct.
     "rustconn-core/src/oui_data.rs",
+    # Vendored Font Awesome Free icons (scripts/update-fontawesome.py): SVG
+    # path data and upstream search terms, not ours to correct.
+    "rustconn/assets/fontawesome/",
 ]
 
 [default.extend-words]
@@ -119,6 +122,11 @@ patronas = "patronas"
 # matcher has to recognise verbatim; "correcting" them would stop the match.
 atual = "atual"
 nowe = "nowe"
+
+# French "authentication": sudo-rs's French translation of the context in its
+# `[sudo: authenticate]` prompt tag, used as a test prompt for the sudo pattern
+# (`rustconn-core/src/automation/expect.rs`). It is server output, not English.
+authentification = "authentification"
 
 [default.extend-identifiers]
 # Field name in the vnc-rs crate's event struct. The source already flags it

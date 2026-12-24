@@ -23,6 +23,19 @@ use rustconn_core::split::{
 use super::types::{DropOutcome, DropSource, EvictionAction, SourceCleanup};
 use crate::i18n::{i18n, i18n_f};
 
+/// Below this pane height the empty pane's status page turns `.compact`: the
+/// full page (128 px icon, title, description, two pill buttons, margins) is
+/// about 480 px tall.
+const EMPTY_PANE_COMPACT_SP: f64 = 520.0;
+/// Below this pane height only the empty pane's two icon buttons remain: the
+/// compact page (title and two buttons, no icon) is about 200 px tall.
+const EMPTY_PANE_ICONS_SP: f64 = 300.0;
+/// Below this pane width only the empty pane's two icon buttons remain.
+const EMPTY_PANE_ICONS_WIDTH_SP: f64 = 260.0;
+/// The empty pane's own minimum size: the icon row and a little margin.
+const EMPTY_PANE_MIN_WIDTH: i32 = 100;
+const EMPTY_PANE_MIN_HEIGHT: i32 = 60;
+
 /// Callback type for "Select Tab" button clicks in empty panels.
 ///
 /// When the user clicks "Select Tab" in an empty panel, this callback is invoked
@@ -159,6 +172,10 @@ pub struct SplitViewAdapter {
     /// The View Only eye in each panel's header. Cleared on rebuild and
     /// repopulated by [`Self::create_pane_header`].
     view_only_icons: Rc<RefCell<HashMap<PanelId, Image>>>,
+    /// The View Only eye drawn over each panel's content, shown only while the
+    /// panel's header is hidden. Cleared on rebuild; each
+    /// [`Self::set_panel_content`] builds a new overlay and registers its eye.
+    view_only_badges: Rc<RefCell<HashMap<PanelId, Image>>>,
     /// The sessions of this layout that are View Only, as last told by
     /// [`Self::set_view_only_sessions`]. Kept so a header rebuilt or relabelled
     /// after a move draws the eye of the session it now shows.
@@ -239,9 +256,36 @@ impl std::fmt::Debug for SplitViewAdapter {
             .field("syncing_broadcast_checks", &self.syncing_broadcast_checks)
             .field("broadcast_toggled_callback", &"<callback>")
             .field("view_only_icons", &self.view_only_icons)
+            .field("view_only_badges", &self.view_only_badges)
             .field("view_only_sessions", &self.view_only_sessions)
             .finish()
     }
+}
+
+/// The View Only eye drawn over a pane whose header is hidden, so a pane
+/// stays marked with "Show connection name in split panes" off. An overlay,
+/// not the header: showing the header would resize an RDP/VNC pane on every
+/// toggle, and an RDP resize can reconnect.
+///
+/// Hidden until [`SplitViewAdapter::sync_view_only_icon`] shows it. It takes
+/// no input, so a click goes through to the session underneath.
+fn pane_view_only_badge() -> Image {
+    let badge = Image::from_icon_name("view-reveal-symbolic");
+    badge.add_css_class("osd");
+    badge.add_css_class("pane-view-only-badge");
+    badge.set_halign(Align::Start);
+    badge.set_valign(Align::Start);
+    badge.set_margin_top(6);
+    badge.set_margin_start(6);
+    badge.set_can_target(false);
+    badge.set_visible(false);
+    badge.set_widget_name("pane-view-only-badge");
+    let hint = i18n("Keyboard and pointer input are not sent to this session");
+    badge.update_property(&[
+        gtk4::accessible::Property::Label(&i18n("View Only")),
+        gtk4::accessible::Property::Description(&hint),
+    ]);
+    badge
 }
 
 impl SplitViewAdapter {
@@ -276,6 +320,7 @@ impl SplitViewAdapter {
             syncing_broadcast_checks: Rc::new(Cell::new(false)),
             broadcast_toggled_callback: Rc::new(RefCell::new(None)),
             view_only_icons: Rc::new(RefCell::new(HashMap::new())),
+            view_only_badges: Rc::new(RefCell::new(HashMap::new())),
             view_only_sessions: RefCell::new(HashSet::new()),
         };
 
@@ -314,6 +359,7 @@ impl SplitViewAdapter {
             syncing_broadcast_checks: Rc::new(Cell::new(false)),
             broadcast_toggled_callback: Rc::new(RefCell::new(None)),
             view_only_icons: Rc::new(RefCell::new(HashMap::new())),
+            view_only_badges: Rc::new(RefCell::new(HashMap::new())),
             view_only_sessions: RefCell::new(HashSet::new()),
         };
 
@@ -1027,7 +1073,15 @@ impl SplitViewAdapter {
                 .insert(panel_id, reveal_container.clone());
             overlay.add_overlay(&reveal_container);
 
+            // The View Only eye for a pane whose header is hidden. Top-left:
+            // the top centre belongs to the session toolbar and the middle of
+            // the right edge to the reveal arrow above.
+            let badge = pane_view_only_badge();
+            overlay.add_overlay(&badge);
+            self.view_only_badges.borrow_mut().insert(panel_id, badge);
+
             panel_widget.append(&overlay);
+            self.sync_view_only_icon(panel_id);
         } else {
             tracing::warn!(
                 "set_panel_content: panel_id={} NOT FOUND in panel_widgets (available: {:?})",
@@ -1065,9 +1119,10 @@ impl SplitViewAdapter {
         protocol_label.set_widget_name("pane-header-protocol");
         header.append(&protocol_label);
 
-        // The View Only eye of the session in this pane: the tab title shows
-        // only the focused pane's, so each header carries its own. Appended
-        // after the two labels, which `set_panel_label` finds by position.
+        // The View Only eye of the session in this pane: the split tab itself
+        // shows its split colour rather than an eye, so each header carries its
+        // own. Appended after the two labels, which `set_panel_label` finds by
+        // position.
         let view_only_icon = Image::from_icon_name("view-reveal-symbolic");
         view_only_icon.set_halign(Align::End);
         view_only_icon.set_visible(false);
@@ -1196,11 +1251,12 @@ impl SplitViewAdapter {
                         &[name],
                     ))]);
                 }
-                // A session moved into this panel brings its own eye.
-                self.sync_view_only_icon(panel_id);
                 // Show header only if labels are globally enabled, or while
                 // it carries a broadcast check box
                 header.set_visible(self.header_wanted(panel_id));
+                // A session moved into this panel brings its own eye, in the
+                // header or over the pane, whichever is showing.
+                self.sync_view_only_icon(panel_id);
             } else {
                 // No session — hide the header regardless of global flag, and
                 // drop the old name: `set_labels_visible` shows any header
@@ -1211,6 +1267,7 @@ impl SplitViewAdapter {
                     name_label.set_label("");
                 }
                 header.set_visible(false);
+                self.sync_view_only_icon(panel_id);
             }
         }
     }
@@ -1219,9 +1276,9 @@ impl SplitViewAdapter {
     /// eye in every pane header.
     ///
     /// Told by the notebook whenever the tab title is re-derived, from the
-    /// same state the tab title's eye comes from, so a pane header and the tab
-    /// never disagree about a session. A pane whose header is hidden keeps the
-    /// icon hidden with it.
+    /// same View Only state the tab indicators read, so a pane header and a
+    /// tab never disagree about a session. A pane whose header is hidden keeps
+    /// the icon hidden with it.
     pub fn set_view_only_sessions(&self, sessions: &[uuid::Uuid]) {
         {
             let mut stored = self.view_only_sessions.borrow_mut();
@@ -1234,15 +1291,37 @@ impl SplitViewAdapter {
         }
     }
 
-    /// Shows a panel's eye when the session it holds is View Only.
+    /// Shows a panel's eye when the session it holds is View Only: in the
+    /// header while the header is shown, over the pane while it is hidden, never
+    /// both.
+    ///
+    /// The overlay copy exists because "Show connection name in split panes"
+    /// hides the header, and the split tab shows its split colour rather than
+    /// an eye, so a hidden header left a View Only pane unmarked. Showing the
+    /// header for it instead would resize an RDP/VNC pane on every toggle, and
+    /// an RDP resize can reconnect (`RdpConfig::resize_needs_reconnect`).
+    ///
+    /// Call it after anything that changes a header's visibility or the session
+    /// a panel holds.
     fn sync_view_only_icon(&self, panel_id: PanelId) {
         let on = self.get_panel_session(panel_id).is_some_and(|session| {
             self.view_only_sessions
                 .borrow()
                 .contains(&session.as_uuid())
         });
+        // The header's own flag, not `is_visible`, which also reads every
+        // parent: a sync while the split is not on screen would otherwise
+        // turn the badge on, and both eyes would show once it is.
+        let header_shown = self
+            .panel_headers
+            .borrow()
+            .get(&panel_id)
+            .is_some_and(WidgetExt::get_visible);
         if let Some(icon) = self.view_only_icons.borrow().get(&panel_id) {
             icon.set_visible(on);
+        }
+        if let Some(badge) = self.view_only_badges.borrow().get(&panel_id) {
+            badge.set_visible(on && !header_shown);
         }
     }
 
@@ -1263,6 +1342,11 @@ impl SplitViewAdapter {
             } else {
                 header.set_visible(false);
             }
+        }
+        // A header that appeared or went away moves the eye with it.
+        let panels: Vec<PanelId> = self.panel_headers.borrow().keys().copied().collect();
+        for panel_id in panels {
+            self.sync_view_only_icon(panel_id);
         }
     }
 
@@ -1542,6 +1626,7 @@ impl SplitViewAdapter {
         self.panel_headers.borrow_mut().clear();
         self.broadcast_checks.borrow_mut().clear();
         self.view_only_icons.borrow_mut().clear();
+        self.view_only_badges.borrow_mut().clear();
         self.panel_reveal_containers.borrow_mut().clear();
         self.paned_widgets.clear();
 
@@ -2098,6 +2183,14 @@ impl SplitViewAdapter {
     /// - A "Select Tab" button below the status page for choosing a session
     /// - A close button (X) in the top-right corner using `gtk4::Overlay`
     /// - The close button triggers panel removal when clicked
+    ///
+    /// The status page has a fixed size (a 128 px icon, a large title, two pill
+    /// buttons), which a small pane cuts off. An `adw::BreakpointBin` scales it
+    /// with the pane, by the pane's own size: below
+    /// [`EMPTY_PANE_COMPACT_SP`] the page is libadwaita's `.compact` one with no
+    /// icon and no description, and below [`EMPTY_PANE_ICONS_SP`] (or a pane narrower than
+    /// [`EMPTY_PANE_ICONS_WIDTH_SP`]) only the two actions remain, as icon
+    /// buttons with their tooltips and accessible names.
     fn create_empty_placeholder(&self, panel_id: PanelId) -> Overlay {
         // Create the status page with placeholder content
         // Use tab-symbolic icon to indicate this is for selecting tabs
@@ -2168,6 +2261,94 @@ impl SplitViewAdapter {
         buttons.append(&select_button);
         buttons.append(&shell_button);
         status_page.set_child(Some(&buttons));
+        // The same two actions as icon buttons, for a pane too small for the
+        // status page. Local Shell clicks the labelled button, so it has one
+        // handler. Select Tab calls the callback itself: the callback hangs its
+        // popover off the button it is given, and the labelled one is hidden
+        // when this row shows.
+        let select_icon = Button::builder()
+            .icon_name("tab-new-symbolic")
+            .tooltip_text(i18n("Choose an open tab to display in this pane"))
+            .valign(Align::Center)
+            .build();
+        select_icon.add_css_class("circular");
+        select_icon.add_css_class("suggested-action");
+        select_icon.update_property(&[gtk4::accessible::Property::Label(&i18n("Select Tab…"))]);
+        {
+            let callback_ref = Rc::clone(&self.select_tab_callback);
+            select_icon.connect_clicked(move |button| {
+                if let Some(ref callback) = *callback_ref.borrow() {
+                    callback(panel_id, button);
+                }
+            });
+        }
+        let shell_icon = Button::builder()
+            .icon_name("utilities-terminal-symbolic")
+            .tooltip_text(i18n("Open a new local shell in this pane"))
+            .valign(Align::Center)
+            .build();
+        shell_icon.add_css_class("circular");
+        shell_icon.update_property(&[gtk4::accessible::Property::Label(&i18n("Local Shell"))]);
+        {
+            let shell_button = shell_button.clone();
+            shell_icon.connect_clicked(move |_| shell_button.emit_clicked());
+        }
+        let icons = GtkBox::new(Orientation::Horizontal, 12);
+        icons.set_halign(Align::Center);
+        icons.set_valign(Align::Center);
+        icons.set_hexpand(true);
+        icons.set_vexpand(true);
+        icons.append(&select_icon);
+        icons.append(&shell_icon);
+        icons.set_visible(false);
+        let content = GtkBox::new(Orientation::Vertical, 0);
+        content.append(&status_page);
+        content.append(&icons);
+        let bin = adw::BreakpointBin::builder()
+            .child(&content)
+            // A breakpoint bin needs a minimum size of its own (libadwaita
+            // warns otherwise). Small, so it does not hold the split open:
+            // the icon row needs about this much.
+            .width_request(EMPTY_PANE_MIN_WIDTH)
+            .height_request(EMPTY_PANE_MIN_HEIGHT)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let max = |kind, sp| adw::BreakpointCondition::new_length(kind, sp, adw::LengthUnit::Sp);
+        let compact = adw::Breakpoint::new(max(
+            adw::BreakpointConditionLengthType::MaxHeight,
+            EMPTY_PANE_COMPACT_SP,
+        ));
+        compact.add_setter(
+            &status_page,
+            "css-classes",
+            Some(&vec!["empty-panel-placeholder".to_owned(), "compact".to_owned()].to_value()),
+        );
+        compact.add_setter(
+            &status_page,
+            "description",
+            Some(&None::<String>.to_value()),
+        );
+        // The 128 px icon alone is most of the page's height; `.compact` does
+        // not shrink it enough for a pane this short.
+        compact.add_setter(&status_page, "icon-name", Some(&None::<String>.to_value()));
+        compact.connect_apply(move |_| tracing::debug!(%panel_id, "empty pane: compact"));
+        bin.add_breakpoint(compact);
+        // Added last, so it wins where both match.
+        let icons_only = adw::Breakpoint::new(adw::BreakpointCondition::new_or(
+            max(
+                adw::BreakpointConditionLengthType::MaxHeight,
+                EMPTY_PANE_ICONS_SP,
+            ),
+            max(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                EMPTY_PANE_ICONS_WIDTH_SP,
+            ),
+        ));
+        icons_only.add_setter(&status_page, "visible", Some(&false.to_value()));
+        icons_only.add_setter(&icons, "visible", Some(&true.to_value()));
+        icons_only.connect_apply(move |_| tracing::debug!(%panel_id, "empty pane: icons only"));
+        bin.add_breakpoint(icons_only);
 
         // Create the close button
         let close_button = Button::builder()
@@ -2186,7 +2367,7 @@ impl SplitViewAdapter {
 
         // Create overlay to position close button over status page
         let overlay = Overlay::new();
-        overlay.set_child(Some(&status_page));
+        overlay.set_child(Some(&bin));
         overlay.add_overlay(&close_button);
         overlay.set_hexpand(true);
         overlay.set_vexpand(true);
@@ -2317,6 +2498,58 @@ mod tests {
     use gtk4::gio::prelude::*;
 
     use super::{PaneMenuState, pane_menu_model};
+
+    /// A View Only session shows its eye in the header while the header is
+    /// shown and over the pane while it is hidden, never both.
+    #[test]
+    #[ignore = "initialises GTK: needs a display and its own process; run alone with `cargo test -p rustconn --bin rustconn -- --ignored --exact split_view::adapter::tests::view_only_eye_moves_between_header_and_pane`"]
+    fn view_only_eye_moves_between_header_and_pane() {
+        use gtk4::prelude::WidgetExt;
+        use rustconn_core::split::{SessionId, SplitDirection};
+
+        if gtk4::init().is_err() {
+            // No display here: runs on a desktop or under Xvfb in CI.
+            return;
+        }
+        let session = SessionId::new();
+        let mut adapter = super::SplitViewAdapter::with_session(session);
+        adapter.split(SplitDirection::Horizontal).expect("split");
+        let panel = adapter
+            .panel_ids()
+            .into_iter()
+            .find(|p| adapter.get_panel_session(*p) == Some(session))
+            .expect("the panel holding the session");
+        adapter.set_panel_content(panel, &gtk4::Box::new(gtk4::Orientation::Vertical, 0));
+        adapter.set_panel_label(panel, Some("host"), Some("SSH"));
+        adapter.set_view_only_sessions(&[session.as_uuid()]);
+
+        // `is_visible` is `gtk_widget_is_visible`, which also checks every
+        // parent: the header's eye shows only while the header does. That is
+        // what the user sees, not the eye's own `visible` flag.
+        let eyes = |a: &super::SplitViewAdapter| {
+            (
+                a.view_only_icons.borrow()[&panel].is_visible(),
+                a.view_only_badges.borrow()[&panel].is_visible(),
+            )
+        };
+        adapter.set_labels_visible(true);
+        assert_eq!(eyes(&adapter), (true, false), "names on: the header's eye");
+        adapter.set_labels_visible(false);
+        assert_eq!(
+            eyes(&adapter),
+            (false, true),
+            "names off: only the eye over the pane"
+        );
+        adapter.set_view_only_sessions(&[]);
+        assert_eq!(eyes(&adapter), (false, false), "not View Only: no eye");
+        adapter.set_view_only_sessions(&[session.as_uuid()]);
+        adapter.set_labels_visible(true);
+        assert_eq!(
+            eyes(&adapter),
+            (true, false),
+            "names back on: the header again"
+        );
+    }
 
     /// The action name of every item, in order.
     fn actions_for(state: PaneMenuState) -> Vec<String> {

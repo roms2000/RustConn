@@ -27,10 +27,10 @@ use ironrdp_rdpdr::pdu::efs::{
     ClientDriveQueryInformationResponse, ClientDriveQuerySecurityResponse,
     ClientDriveQueryVolumeInformationResponse, ClientDriveSetInformationResponse,
     ClientDriveSetSecurityResponse, CreateDisposition, CreateOptions, DesiredAccess,
-    DeviceCloseRequest, DeviceCloseResponse, DeviceControlRequest, DeviceControlResponse,
-    DeviceCreateRequest, DeviceCreateResponse, DeviceFlushBuffersResponse, DeviceIoResponse,
-    DeviceReadRequest, DeviceReadResponse, DeviceWriteRequest, DeviceWriteResponse,
-    FileAttributeTagInformation, FileAttributes, FileBasicInformation,
+    DeviceAnnounceHeader, DeviceCloseRequest, DeviceCloseResponse, DeviceControlRequest,
+    DeviceControlResponse, DeviceCreateRequest, DeviceCreateResponse, DeviceFlushBuffersResponse,
+    DeviceIoResponse, DeviceReadRequest, DeviceReadResponse, DeviceWriteRequest,
+    DeviceWriteResponse, FileAttributeTagInformation, FileAttributes, FileBasicInformation,
     FileBothDirectoryInformation, FileDirectoryInformation, FileFsAttributeInformation,
     FileFsFullSizeInformation, FileFsSizeInformation, FileFsVolumeInformation,
     FileFullDirectoryInformation, FileInformationClass, FileInformationClassLevel,
@@ -45,8 +45,8 @@ use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_svc::SvcMessage;
 use tracing::{debug, trace, warn};
 
-use super::RdpClientEvent;
 use super::dir_watcher::{DirectoryChange, DirectoryWatcher, WatchRequest};
+use super::{RdpClientEvent, SharedFolder};
 
 /// A cached directory entry returned one PDU at a time.
 #[derive(Debug, Clone)]
@@ -996,7 +996,7 @@ impl RustConnRdpdrBackend {
                             | FileSystemAttributes::FILE_CASE_PRESERVED_NAMES
                             | FileSystemAttributes::FILE_UNICODE_ON_DISK,
                         max_component_name_len: 255,
-                        file_system_name: "RustConn".to_owned(),
+                        file_system_name: "RustConn".to_owned().into(),
                     },
                 ))
             }
@@ -1005,7 +1005,7 @@ impl RustConnRdpdrBackend {
                     volume_creation_time: unix_to_filetime(0),
                     volume_serial_number: 0x1234_5678,
                     supports_objects: Boolean::False,
-                    volume_label: "RustConn".to_owned(),
+                    volume_label: "RustConn".to_owned().into(),
                 }),
             ),
             FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION => {
@@ -1805,6 +1805,151 @@ fn parse_cups_default(stdout: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The key under which two announced names are the same share on the server.
+///
+/// Windows resolves `\\tsclient\<name>` without regard to case, and MS-RDPEFS
+/// does not say whether the server keeps a trailing colon, so `Docs`, `docs`
+/// and `DOCS:` count as one share. IronRDP's own duplicate check
+/// (`drive_wire_name` in its FFI) uses the same key: upper-casing and dropping
+/// the colon can only make more names collide, never let a colliding pair
+/// through.
+fn drive_name_key(announced: &str) -> String {
+    announced
+        .strip_suffix(':')
+        .unwrap_or(announced)
+        .to_uppercase()
+}
+
+/// Returns the name to announce for each of `folders`, in the same order.
+///
+/// Each name is the folder's `DeviceAnnounceHeader::announced_drive_name`,
+/// which replaces the characters Windows refuses in a drive name. Two folders whose names
+/// are the same share on the server ([`drive_name_key`]) would leave one of
+/// them unreachable, so the first keeps the name and each later one gets the
+/// first free numbered suffix: `Docs`, `Docs (2)`, `Docs (3)`. The order of
+/// `folders` decides, so a folder keeps its name from one connection to the
+/// next, and a suffix never takes the name another folder was configured with.
+/// Every name that differs from the configured one is logged.
+pub(crate) fn announced_drive_names(folders: &[SharedFolder]) -> Vec<String> {
+    let requested: Vec<String> = folders
+        .iter()
+        .map(|folder| DeviceAnnounceHeader::announced_drive_name(&folder.name))
+        .collect();
+    // Every configured name is reserved before any suffix is picked.
+    let mut taken: HashSet<String> = requested.iter().map(|name| drive_name_key(name)).collect();
+    // The folder that holds each name, named in the log of a folder renamed after it.
+    let mut holders: HashMap<String, &Path> = HashMap::new();
+    let mut announced = Vec::with_capacity(folders.len());
+    for (folder, name) in folders.iter().zip(requested) {
+        let key = drive_name_key(&name);
+        if let Some(holder) = holders.get(&key).copied() {
+            // A suffix after a trailing colon would leave the colon before the end.
+            let stem = name.strip_suffix(':').unwrap_or(&name);
+            let mut number = 2_usize;
+            let renamed = loop {
+                let candidate = format!("{stem} ({number})");
+                if taken.insert(drive_name_key(&candidate)) {
+                    break candidate;
+                }
+                number += 1;
+            };
+            warn!(
+                path = %folder.path.display(),
+                configured = %folder.name,
+                announced = %renamed,
+                same_name_as = %holder.display(),
+                "Shared folder renamed: another one has the same name on the server"
+            );
+            announced.push(renamed);
+        } else {
+            if name != folder.name {
+                debug!(
+                    path = %folder.path.display(),
+                    configured = %folder.name,
+                    announced = %name,
+                    "Shared folder announced with `_` for characters Windows refuses"
+                );
+            }
+            holders.insert(key, folder.path.as_path());
+            announced.push(name);
+        }
+    }
+    announced
+}
+
+#[cfg(test)]
+mod drive_name_tests {
+    use super::{SharedFolder, announced_drive_names};
+
+    /// The names announced for folders configured with `names`, in order.
+    fn announced(names: &[&str]) -> Vec<String> {
+        let folders: Vec<SharedFolder> = names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| SharedFolder::new(*name, format!("/srv/share-{idx}")))
+            .collect();
+        announced_drive_names(&folders)
+    }
+
+    #[test]
+    fn distinct_names_are_announced_as_configured() {
+        assert_eq!(
+            announced(&["Documents", "Downloads", "Music"]),
+            ["Documents", "Downloads", "Music"]
+        );
+    }
+
+    #[test]
+    fn an_exact_duplicate_gets_a_numbered_suffix() {
+        assert_eq!(
+            announced(&["Docs", "Docs", "Docs"]),
+            ["Docs", "Docs (2)", "Docs (3)"]
+        );
+    }
+
+    /// `a/b` and `a\b` are both announced as `a_b`.
+    #[test]
+    fn names_that_sanitize_to_the_same_share_get_a_numbered_suffix() {
+        assert_eq!(announced(&["a/b", r"a\b"]), ["a_b", "a_b (2)"]);
+    }
+
+    #[test]
+    fn names_differing_only_in_case_get_a_numbered_suffix() {
+        assert_eq!(
+            announced(&["Docs", "docs", "DOCS"]),
+            ["Docs", "docs (2)", "DOCS (3)"]
+        );
+        assert_eq!(
+            announced(&["Документи", "документи"]),
+            ["Документи", "документи (2)"]
+        );
+    }
+
+    /// Before IronRDP#2383, upstream announced every character outside ASCII
+    /// as `_`, which would have announced `Фото` and `Звук` both as `____`.
+    #[test]
+    fn distinct_names_outside_ascii_do_not_collide() {
+        assert_eq!(announced(&["Фото", "Звук"]), ["Фото", "Звук"]);
+        assert_eq!(
+            announced(&["Загрузки", "Документи"]),
+            ["Загрузки", "Документи"]
+        );
+    }
+
+    #[test]
+    fn a_trailing_colon_does_not_make_a_name_distinct() {
+        assert_eq!(announced(&["C", "c:"]), ["C", "c (2)"]);
+    }
+
+    #[test]
+    fn a_suffix_never_takes_the_name_of_another_folder() {
+        assert_eq!(
+            announced(&["Docs", "Docs", "Docs (2)"]),
+            ["Docs", "Docs (3)", "Docs (2)"]
+        );
+    }
+}
+
 #[cfg(test)]
 mod notify_tests {
     use super::build_file_notify_info;
@@ -2067,9 +2212,12 @@ mod drive_io_tests {
             !dir.path().join("probe.txt").exists(),
             "old name must be gone"
         );
-        // Follow-up IRPs reuse the same file_id, so the tracked path must move too.
-        let expected = dir
-            .path()
+        // Follow-up IRPs reuse the same file_id, so the tracked path must move
+        // too. It lies under the canonical share root (`resolve_share_path`),
+        // which differs from `dir.path()` on macOS: the temp dir is under
+        // `/var`, a symlink to `/private/var`.
+        let expected = std::fs::canonicalize(dir.path())
+            .expect("canonical temp dir")
             .join("renamed.txt")
             .to_string_lossy()
             .into_owned();
@@ -2171,11 +2319,16 @@ mod drive_io_tests {
             backend.resolve_share_path(1, "\\escape\\outside.txt"),
             Err(NtStatus::ACCESS_DENIED)
         ));
+        // Resolved paths lie under the canonical share root, which differs from
+        // `share.path()` on macOS: the temp dir is under `/var`, a symlink to
+        // `/private/var`.
         assert_eq!(
             backend
                 .resolve_share_path(1, "\\safe\\file.txt")
                 .expect("safe path"),
-            share.path().join("safe/file.txt")
+            std::fs::canonicalize(share.path())
+                .expect("canonical share")
+                .join("safe/file.txt")
         );
     }
 

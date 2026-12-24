@@ -50,6 +50,10 @@ impl TerminalNotebook {
         // from a PTY nobody is on any more.
         self.teardown_relay(session_id);
 
+        // The first connect and every reconnect start under the card. Nothing is
+        // registered here: the output observer lives as long as the session.
+        self.rearm_connecting(session_id);
+
         let env_vec = build_child_env(envv, ssh_agent_socket);
         let env_refs: Vec<&str> = env_vec.iter().map(|e| e.as_str()).collect();
         // Diagnostics keep naming the session's own command, not `sh`, so a
@@ -123,10 +127,10 @@ impl TerminalNotebook {
             .borrow_mut()
             .insert(session_id, child.pid as i32);
 
-        self.deliver_output_to(session_id, &terminal, output);
+        let drained = self.deliver_output_to(session_id, &terminal, output);
         self.forward_input_from(session_id, &terminal);
         self.watch_grid_size(session_id, &terminal);
-        watch_child_exit(&terminal, child.pid, cleanup);
+        watch_child_exit(&terminal, child.pid, cleanup, drained);
 
         true
     }
@@ -143,6 +147,9 @@ impl TerminalNotebook {
         command_name: &str,
         error: &pty_spawn::SpawnError,
     ) {
+        // No child exists, so no output and no child-exit will take the card down.
+        self.dismiss_connecting(session_id);
+
         let not_found = error.is_not_found();
         // A command that never started leaves no child to exit, so the sidebar
         // would stay on "connecting" for good; report the failure here.
@@ -157,51 +164,49 @@ impl TerminalNotebook {
             cb(connection_id);
         }
 
-        if let Some(page) = self.sessions.borrow().get(&session_id) {
-            page.set_indicator_icon(Some(&gio::ThemedIcon::new("network-offline-symbolic")));
-            page.set_indicator_tooltip(&i18n("Session disconnected"));
-            page.set_indicator_activatable(false);
+        // A spawn failure leaves the session disconnected: the canonical mark
+        // updates the state set and recomputes the indicator from it.
+        self.mark_tab_disconnected(session_id);
+        if let Some(page) = self.sessions.borrow().get(&session_id)
+            && let Ok(outer) = page.child().downcast::<GtkBox>()
+            && let Some(inner) = outer.first_child()
+            && let Ok(container) = inner.downcast::<GtkBox>()
+        {
+            let connection_id = self
+                .session_info
+                .borrow()
+                .get(&session_id)
+                .map_or_else(Uuid::nil, |i| i.connection_id);
 
-            if let Ok(outer) = page.child().downcast::<GtkBox>()
-                && let Some(inner) = outer.first_child()
-                && let Ok(container) = inner.downcast::<GtkBox>()
-            {
-                let connection_id = self
-                    .session_info
-                    .borrow()
-                    .get(&session_id)
-                    .map_or_else(Uuid::nil, |i| i.connection_id);
+            let banner = GtkBox::new(Orientation::Horizontal, 6);
+            banner.set_margin_start(12);
+            banner.set_margin_end(12);
+            banner.set_margin_top(6);
+            banner.set_margin_bottom(6);
+            banner.set_halign(gtk4::Align::Center);
+            banner.set_widget_name("reconnect-banner");
 
-                let banner = GtkBox::new(Orientation::Horizontal, 6);
-                banner.set_margin_start(12);
-                banner.set_margin_end(12);
-                banner.set_margin_top(6);
-                banner.set_margin_bottom(6);
-                banner.set_halign(gtk4::Align::Center);
-                banner.set_widget_name("reconnect-banner");
+            let label = gtk4::Label::new(Some(&if not_found {
+                i18n_f("Command not found: {}", &[command_name])
+            } else {
+                i18n_f("Failed to start '{}'", &[command_name])
+            }));
+            label.add_css_class("dim-label");
 
-                let label = gtk4::Label::new(Some(&if not_found {
-                    i18n_f("Command not found: {}", &[command_name])
-                } else {
-                    i18n_f("Failed to start '{}'", &[command_name])
-                }));
-                label.add_css_class("dim-label");
+            let button = gtk4::Button::with_label(&i18n("Reconnect"));
+            button.add_css_class("suggested-action");
+            button.set_tooltip_text(Some(&i18n("Reconnect to this session")));
 
-                let button = gtk4::Button::with_label(&i18n("Reconnect"));
-                button.add_css_class("suggested-action");
-                button.set_tooltip_text(Some(&i18n("Reconnect to this session")));
+            banner.append(&label);
+            banner.append(&button);
+            container.append(&banner);
 
-                banner.append(&label);
-                banner.append(&button);
-                container.append(&banner);
-
-                let on_reconnect = self.on_reconnect.clone();
-                button.connect_clicked(move |_| {
-                    if let Some(ref cb) = *on_reconnect.borrow() {
-                        cb(session_id, connection_id);
-                    }
-                });
-            }
+            let on_reconnect = self.on_reconnect.clone();
+            button.connect_clicked(move |_| {
+                if let Some(ref cb) = *on_reconnect.borrow() {
+                    cb(session_id, connection_id);
+                }
+            });
         }
 
         let msg = if not_found {

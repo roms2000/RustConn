@@ -54,6 +54,11 @@ fn register_selected_and_by_id(
     window.add_action(&by_id_action);
 }
 
+/// How long `xdg-settings` gets to name the default web browser. It is a shell
+/// script that asks the desktop's own tools, and a desktop that does not answer
+/// must not hold up the tunnelled browser.
+const DEFAULT_BROWSER_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Why the external tunnel browser could not be resolved.
 enum TunnelBrowserError {
     /// A command is configured but does not name a Chromium-family browser.
@@ -111,6 +116,29 @@ impl Drop for BrowserTunnelStart {
             }
         });
     }
+}
+
+/// Whether a SOCKS tunnel to `jump_conn` must look its password up before it
+/// spawns.
+///
+/// Only an OpenSSH host whose password is saved somewhere (Vault, Variable,
+/// Inherit, Script) and not already cached. A Tailscale SSH host authenticates
+/// with its tailnet identity, a key or agent host (`None`) has no password, and
+/// a Prompt one is used only from the cache, as on the other jump-host tunnels;
+/// without a password the tunnel runs with `BatchMode=yes`. A Vault the backend
+/// is known to have no entry for is not asked again
+/// ([`crate::vault_miss_cache`]).
+fn socks_tunnel_needs_password_lookup(
+    jump_conn: &rustconn_core::Connection,
+    has_cached_password: bool,
+    vault_known_missing: bool,
+) -> bool {
+    use rustconn_core::models::PasswordSource;
+    !has_cached_password
+        && rustconn_core::ssh_tunnel::socks_tunnel_route(jump_conn)
+            == Some(rustconn_core::ssh_tunnel::SocksTunnelRoute::OpenSsh)
+        && crate::state::password_source_needs_resolution(&jump_conn.password_source)
+        && !(vault_known_missing && jump_conn.password_source == PasswordSource::Vault)
 }
 
 impl MainWindow {
@@ -383,11 +411,16 @@ impl MainWindow {
                     if let Err(e) = &result {
                         drop(state_mut);
                         tracing::warn!(%e, item_type, %id, "Failed to restore deleted item");
+                        // The restore the user asked for did not happen: say why
+                        // in a dialog; the toast here gave no reason.
                         if let Some(win) = window_weak.upgrade() {
-                            crate::toast::show_toast_on_window(
+                            crate::alert::show_error(
                                 &win,
-                                &crate::i18n::i18n("Restore failed"),
-                                crate::toast::ToastType::Error,
+                                &crate::i18n::i18n("Item Not Restored"),
+                                &crate::i18n::i18n_f(
+                                    "The item could not be restored: {}. It may have been restored already, or removed when the Trash was emptied.",
+                                    &[&e.to_string()],
+                                ),
                             );
                         }
                     } else {
@@ -633,7 +666,7 @@ impl MainWindow {
                 && let Some(id_str) = param.get::<String>()
                 && let Ok(conn_id) = Uuid::parse_str(&id_str)
             {
-                tracing::info!(%conn_id, "Retrying connection from toast");
+                tracing::info!(%conn_id, "Retrying connection from its failure tab");
                 Self::start_connection_with_credential_resolution(
                     state_clone.clone(),
                     notebook_clone.clone(),
@@ -985,11 +1018,20 @@ impl MainWindow {
     /// `on_ready` back on the GTK thread.
     ///
     /// The tunnel reuses that connection's key (resolved through the group
-    /// chain), its own jump-host chain and any session-cached password. It is
-    /// the shared primitive behind both a Web connection's `tunnel_via` and the
-    /// SSH sidebar's "Open Browser via Tunnel" action. The params are read from
-    /// `AppState` here (cheap, on the GTK thread, borrow released before the
-    /// worker starts); only the blocking spawn+wait moves to a worker.
+    /// chain), its own jump-host chain and its password. It is the shared
+    /// primitive behind both a Web connection's `tunnel_via` and the SSH
+    /// sidebar's "Open Browser via Tunnel" action.
+    ///
+    /// The password comes from the session cache; on a miss, a connection whose
+    /// password is saved (Vault, Variable, Inherit, Script) has it looked up
+    /// first through [`crate::state::resolve_credentials_gtk`], off the GTK
+    /// thread, so the first open does not depend on an SSH session to that host
+    /// having cached it already. A Prompt password is used only when cached (the
+    /// other jump-host tunnels do the same); key and agent hosts skip the lookup
+    /// and keep `BatchMode=yes`. See [`socks_tunnel_needs_password_lookup`].
+    ///
+    /// The params are read from `AppState` on the GTK thread (borrow released
+    /// before the worker starts); only the blocking spawn+wait moves to a worker.
     ///
     /// `on_ready` receives `Err(message)` when the connection is gone, the state
     /// is momentarily busy, or `ssh` fails to establish the proxy.
@@ -1006,7 +1048,64 @@ impl MainWindow {
     where
         C: FnOnce(Result<rustconn_core::ssh_tunnel::SshTunnel, String>) + 'static,
     {
-        let params = match Self::socks_tunnel_params_for(state, jump_id) {
+        let Some(backend) = Self::socks_tunnel_lookup_backend(state, jump_id) else {
+            Self::spawn_socks_tunnel_async(state, jump_id, None, on_ready);
+            return;
+        };
+        let state_cb = std::rc::Rc::clone(state);
+        crate::state::resolve_credentials_gtk(state, jump_id, move |result| {
+            use rustconn_core::sync::CredentialResolutionResult;
+            use secrecy::ExposeSecret;
+            let password = match result {
+                Ok(CredentialResolutionResult::Resolved(credentials)) => credentials
+                    .password
+                    .filter(|password| !password.expose_secret().is_empty()),
+                Ok(CredentialResolutionResult::VaultEntryMissing { .. }) => {
+                    crate::vault_miss_cache::note_missing(jump_id, backend);
+                    None
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(%error, %jump_id, "SOCKS tunnel: password lookup failed");
+                    None
+                }
+            };
+            Self::spawn_socks_tunnel_async(&state_cb, jump_id, password, on_ready);
+        });
+    }
+
+    /// The preferred secret backend when the SOCKS tunnel to `jump_id` must look
+    /// its password up before it spawns, `None` when it goes straight on.
+    ///
+    /// Reads `AppState` on the GTK thread; the decision itself is
+    /// [`socks_tunnel_needs_password_lookup`].
+    fn socks_tunnel_lookup_backend(
+        state: &SharedAppState,
+        jump_id: Uuid,
+    ) -> Option<rustconn_core::config::SecretBackendType> {
+        use secrecy::ExposeSecret;
+        let state_ref = state.try_borrow().ok()?;
+        let jump_conn = state_ref.get_connection(jump_id)?;
+        let has_cached_password = state_ref
+            .get_cached_credentials(jump_id)
+            .is_some_and(|c| !c.password.expose_secret().is_empty());
+        let backend = state_ref.settings().secrets.preferred_backend;
+        let vault_known_missing = crate::vault_miss_cache::known_missing(jump_id, backend);
+        socks_tunnel_needs_password_lookup(jump_conn, has_cached_password, vault_known_missing)
+            .then_some(backend)
+    }
+
+    /// Builds the params for the SOCKS tunnel to `jump_id` with `password` (or
+    /// the cached one) and raises it on a worker; `on_ready` runs on the GTK thread.
+    fn spawn_socks_tunnel_async<C>(
+        state: &SharedAppState,
+        jump_id: Uuid,
+        password: Option<secrecy::SecretString>,
+        on_ready: C,
+    ) where
+        C: FnOnce(Result<rustconn_core::ssh_tunnel::SshTunnel, String>) + 'static,
+    {
+        let params = match Self::socks_tunnel_params_for(state, jump_id, password) {
             Ok(params) => params,
             Err(msg) => {
                 on_ready(Err(msg));
@@ -1029,6 +1128,9 @@ impl MainWindow {
     /// Builds the [`rustconn_core::ssh_tunnel::SshTunnelParams`] for a SOCKS tunnel to `jump_id`, reading
     /// everything the spawn needs from `AppState`.
     ///
+    /// `resolved` is the password a lookup just found; without one, the
+    /// session-cached password is used, if any.
+    ///
     /// Split from [`Self::spawn_socks_tunnel`] so the spawn — which blocks while
     /// `ssh` connects and the port comes up — can run off the GTK thread while
     /// this cheap, borrow-only half stays on it. See
@@ -1041,6 +1143,7 @@ impl MainWindow {
     fn socks_tunnel_params_for(
         state: &SharedAppState,
         jump_id: Uuid,
+        resolved: Option<secrecy::SecretString>,
     ) -> Result<rustconn_core::ssh_tunnel::SshTunnelParams, String> {
         let state_ref = state
             .try_borrow()
@@ -1075,17 +1178,16 @@ impl MainWindow {
             jump_dest = format!("{user}@{jump_dest}");
         }
         let groups = state_ref.list_groups_owned();
-        let identity_file =
-            rustconn_core::connection::ssh_inheritance::resolve_ssh_key_path(jump_conn, &groups)
-                .and_then(|p| rustconn_core::resolve_key_path(&p))
-                .map(|p| p.to_string_lossy().to_string());
-        let password = state_ref
-            .get_cached_credentials(jump_id)
-            .filter(|c| {
-                use secrecy::ExposeSecret;
-                !c.password.expose_secret().is_empty()
-            })
-            .map(|c| c.password.clone());
+        let identity_file = super::protocols_ssh::tunnel_identity_file(jump_conn, &groups);
+        let password = resolved.or_else(|| {
+            state_ref
+                .get_cached_credentials(jump_id)
+                .filter(|c| {
+                    use secrecy::ExposeSecret;
+                    !c.password.expose_secret().is_empty()
+                })
+                .map(|c| c.password.clone())
+        });
         let extra_args = super::protocols::resolve_jump_chain_for_tunnel(
             &state_ref,
             jump_conn,
@@ -1124,8 +1226,8 @@ impl MainWindow {
             rustconn_core::ssh_tunnel::create_socks_tunnel(params).map_err(|e| e.to_string())?;
         rustconn_core::ssh_tunnel::wait_for_tunnel_ready(
             &mut tunnel,
-            40,
-            std::time::Duration::from_millis(250),
+            rustconn_core::ssh_tunnel::TUNNEL_READY_ATTEMPTS,
+            rustconn_core::ssh_tunnel::TUNNEL_READY_INTERVAL,
         )
         .map_err(|e| e.to_string())?;
         tracing::info!(socks_port = tunnel.local_port(), "SOCKS tunnel ready");
@@ -1181,7 +1283,7 @@ impl MainWindow {
             }
             Err(rustconn_core::protocol::SocksPasswordVariableError::NotSecret(_)) => {
                 return Err(crate::i18n::i18n_f(
-                    "The SOCKS proxy password variable ‘{}’ is not secret, so it was not used. Mark it as secret in Global Variables.",
+                    "The SOCKS proxy password variable ‘{}’ is not secret, so it was not used. Mark it as secret where it is defined: in Global Variables or in the connection’s Local Variables.",
                     &[variable],
                 ));
             }
@@ -1292,11 +1394,27 @@ impl MainWindow {
     /// default is Firefox or another non-Chromium browser — the caller then
     /// falls back to probing `PATH`. Honouring the user's actual default is the
     /// point (issue: tunnelled browser ignored the chosen default).
+    ///
+    /// Blocks while `xdg-settings` runs, for at most
+    /// [`DEFAULT_BROWSER_QUERY_BUDGET`], so it is called off the GTK thread
+    /// (see [`Self::open_browser_via_tunnel`]).
     fn system_default_chromium_browser() -> Option<String> {
-        let output = std::process::Command::new("xdg-settings")
+        let child = std::process::Command::new("xdg-settings")
             .args(["get", "default-web-browser"])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .ok()?;
+        // A timeout is logged by `wait_bounded`, which also kills and reaps the
+        // child; the lookup then goes on with `$BROWSER` and `PATH`.
+        let output = rustconn_core::proc::wait_bounded(
+            child,
+            DEFAULT_BROWSER_QUERY_BUDGET,
+            "xdg-settings default-web-browser",
+        )
+        .ok()?
+        .output()?;
         if !output.status.success() {
             return None;
         }
@@ -1455,9 +1573,9 @@ impl MainWindow {
 
         // A repeat click while the tunnel is starting is ignored: the first click
         // already raises one tunnel and one browser. Checked before anything else
-        // runs (browser detection spawns a process on this thread). The guard
-        // moves into the tunnel callback, so the mark is cleared on success and
-        // on failure alike, and by `Drop` on every early return below.
+        // runs. The guard moves into the browser lookup's callback and from there
+        // into the tunnel callback, so the mark is cleared on success and on
+        // failure alike, and by `Drop` on every early return.
         let Some(start_guard) = BrowserTunnelStart::begin(connection_id) else {
             crate::toast::show_info_toast_on_active_window(&crate::i18n::i18n(
                 "Starting the tunnel…",
@@ -1465,36 +1583,69 @@ impl MainWindow {
             return;
         };
 
-        // Only consulted by the embedded path; a build without it browses external.
-        // Decide the external browser up front (does not need the tunnel yet).
-        // A configured command wins; empty auto-detects, preferring the system
-        // default browser when it is Chromium, then $BROWSER, then PATH.
-        let external = Self::resolve_tunnel_browser(&browser_command);
-
-        // Embedded first when the setting asks for it. On a build without the
-        // embedded browser this is forced false below, so the external path runs.
-        let use_embedded_first = prefer_embedded;
-
-        // Resolve which path to take *before* raising the tunnel, so a launch
-        // that cannot proceed never opens a proxy it will not use.
-        //
-        // The external-browser choice matters only when we are not using the
-        // embedded browser first. When it is unusable — a configured command
-        // that is not Chromium or not found, or no Chromium at all — the outcome
-        // is the same shape: explain the reason, then fall back to the embedded
-        // browser if this build has it (it can always tunnel), otherwise stop
-        // with an "install a Chromium-based browser" error. The only difference
-        // per case is the wording, so it is computed once here.
-        //
         // `embedded_available` is a runtime flag rather than raw `cfg!` so the
-        // match arms below read the same on both builds; the compiler prunes the
-        // dead branch. It is simply whether this build has the feature — no
+        // code below reads the same on both builds; the compiler prunes the dead
+        // branch. It is simply whether this build has the feature — no
         // snap-specific gating, for parity with Flatpak.
         #[cfg(feature = "web-embedded")]
         let embedded_available = true;
         #[cfg(not(feature = "web-embedded"))]
         let embedded_available = false;
 
+        // Embedded first when the setting asks for it and the build has it. The
+        // command is external-only; an invalid one must not block the embedded
+        // path the user actually asked for, so it is not even looked up.
+        if prefer_embedded && embedded_available {
+            Self::open_tunnelled_browser(
+                state,
+                notebook,
+                sidebar,
+                connection_id,
+                start_guard,
+                TunnelBrowserPath::Embedded,
+                start_url,
+            );
+            return;
+        }
+
+        // Decide the external browser before raising the tunnel, so a launch that
+        // cannot proceed never opens a proxy it will not use. A configured
+        // command wins; empty auto-detects, preferring the system default browser
+        // when it is Chromium, then $BROWSER, then PATH. Auto-detection runs
+        // `xdg-settings`, a shell script that asks the desktop's own tools, so
+        // the lookup runs on a worker and the rest continues on the GTK thread.
+        let state_cb = std::rc::Rc::clone(state);
+        let notebook_cb = notebook.clone();
+        let sidebar_cb = sidebar.clone();
+        crate::utils::spawn_blocking_with_callback(
+            move || Self::resolve_tunnel_browser(&browser_command),
+            move |external| {
+                let path = Self::tunnel_browser_path(external, embedded_available);
+                Self::open_tunnelled_browser(
+                    &state_cb,
+                    &notebook_cb,
+                    &sidebar_cb,
+                    connection_id,
+                    start_guard,
+                    path,
+                    start_url,
+                );
+            },
+        );
+    }
+
+    /// The way to open the tunnelled browser, given the external browser lookup.
+    ///
+    /// When the external browser is unusable — a configured command that is not
+    /// Chromium or not found, or no Chromium at all — the outcome is the same
+    /// shape: explain the reason, then fall back to the embedded browser if this
+    /// build has it (it can always tunnel), otherwise stop with an "install a
+    /// Chromium-based browser" error. The only difference per case is the
+    /// wording. Runs on the GTK thread: it shows the toasts.
+    fn tunnel_browser_path(
+        external: Result<(String, Vec<String>), TunnelBrowserError>,
+        embedded_available: bool,
+    ) -> TunnelBrowserPath {
         // Emits the reason a chosen/auto external browser is unusable. When the
         // embedded browser will pick up the slack the message is informational
         // ("… opening the embedded browser instead"); when nothing can proceed
@@ -1511,44 +1662,51 @@ impl MainWindow {
                 }
             };
 
-        let path = if use_embedded_first && embedded_available {
-            // The command is external-only; an invalid one must not block the
-            // embedded path the user actually asked for.
-            TunnelBrowserPath::Embedded
-        } else {
-            match external {
-                Ok((browser, extra_args)) => TunnelBrowserPath::External(browser, extra_args),
-                Err(TunnelBrowserError::NotChromium(bin)) => external_unusable(
-                    crate::i18n::i18n_f(
-                        "The tunnelled browser command ‘{}’ can't use a proxy; opening the embedded browser instead. Set a Chromium-based browser or Firefox in Settings to use an external browser.",
-                        &[&bin],
-                    ),
-                    &crate::i18n::i18n_f(
-                        "The tunnelled browser command ‘{}’ is not a Chromium-based browser. Only Chromium-family browsers can be proxied through the tunnel; set a chromium/chrome/brave/vivaldi/edge command in Settings.",
-                        &[&bin],
-                    ),
+        match external {
+            Ok((browser, extra_args)) => TunnelBrowserPath::External(browser, extra_args),
+            Err(TunnelBrowserError::NotChromium(bin)) => external_unusable(
+                crate::i18n::i18n_f(
+                    "The tunnelled browser command ‘{}’ can't use a proxy; opening the embedded browser instead. Set a Chromium-based browser or Firefox in Settings to use an external browser.",
+                    &[&bin],
                 ),
-                Err(TunnelBrowserError::NotFound(bin)) => external_unusable(
-                    crate::i18n::i18n_f(
-                        "The tunnelled browser command ‘{}’ was not found on PATH; opening the embedded browser instead. Check the command in Settings, or clear it to auto-detect a browser.",
-                        &[&bin],
-                    ),
-                    &crate::i18n::i18n_f(
-                        "The tunnelled browser command ‘{}’ was not found on PATH. Check the command in Settings, or clear it to auto-detect a browser.",
-                        &[&bin],
-                    ),
+                &crate::i18n::i18n_f(
+                    "The tunnelled browser command ‘{}’ is not a Chromium-based browser. Only Chromium-family browsers can be proxied through the tunnel; set a chromium/chrome/brave/vivaldi/edge command in Settings.",
+                    &[&bin],
                 ),
-                Err(TunnelBrowserError::NoneFound) => external_unusable(
-                    crate::i18n::i18n(
-                        "No Chromium-based browser found; opening the embedded browser instead. Install a Chromium-based browser to tunnel an external one.",
-                    ),
-                    &crate::i18n::i18n(
-                        "No Chromium-based browser found. Install a Chromium-based browser, or use a build with the embedded browser, to open a tunnelled browser.",
-                    ),
+            ),
+            Err(TunnelBrowserError::NotFound(bin)) => external_unusable(
+                crate::i18n::i18n_f(
+                    "The tunnelled browser command ‘{}’ was not found on PATH; opening the embedded browser instead. Check the command in Settings, or clear it to auto-detect a browser.",
+                    &[&bin],
                 ),
-            }
-        };
+                &crate::i18n::i18n_f(
+                    "The tunnelled browser command ‘{}’ was not found on PATH. Check the command in Settings, or clear it to auto-detect a browser.",
+                    &[&bin],
+                ),
+            ),
+            Err(TunnelBrowserError::NoneFound) => external_unusable(
+                crate::i18n::i18n(
+                    "No Chromium-based browser found; opening the embedded browser instead. Install a Chromium-based browser to tunnel an external one.",
+                ),
+                &crate::i18n::i18n(
+                    "No Chromium-based browser found. Install a Chromium-based browser, or use a build with the embedded browser, to open a tunnelled browser.",
+                ),
+            ),
+        }
+    }
 
+    /// Raises the SOCKS tunnel to `connection_id` and opens the browser on
+    /// `path` once it is up. `start_guard` is released when the outcome is
+    /// known.
+    fn open_tunnelled_browser(
+        state: &SharedAppState,
+        notebook: &SharedNotebook,
+        sidebar: &SharedSidebar,
+        connection_id: Uuid,
+        start_guard: BrowserTunnelStart,
+        path: TunnelBrowserPath,
+        start_url: String,
+    ) {
         // Nothing viable — the toast is already shown, so stop before opening a
         // proxy that would go unused.
         if matches!(path, TunnelBrowserPath::Fail) {
@@ -1777,7 +1935,12 @@ impl MainWindow {
             Ok(relay) => relay,
             Err(message) => {
                 sidebar.update_connection_status(&connection_id.to_string(), "failed");
-                crate::toast::show_error_toast_on_active_window(&message);
+                super::session_start::report_connection_failure(
+                    state,
+                    notebook,
+                    connection_id,
+                    Some(&message),
+                );
                 return;
             }
         };
@@ -1839,10 +2002,15 @@ impl MainWindow {
                     Err(msg) => {
                         tracing::error!(connection = %conn_name, error = %msg, "Web SOCKS tunnel failed");
                         sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
-                        crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
-                            "Could not open the SSH tunnel: {}",
-                            &[&msg],
-                        ));
+                        super::session_start::report_connection_failure(
+                            &state_cb,
+                            &notebook_cb,
+                            connection_id,
+                            Some(&crate::i18n::i18n_f(
+                                "Could not open the SSH tunnel: {}",
+                                &[&msg],
+                            )),
+                        );
                         return;
                     }
                 };
@@ -1869,20 +2037,25 @@ impl MainWindow {
                         });
 
                         // If the very first load never paints (bad host, DNS/SOCKS
-                        // `Name or service not known`), close the blank tab and toast
-                        // the reason instead of leaving an empty browser behind.
+                        // `Name or service not known`), the blank tab gives way to
+                        // a failure tab with the reason (issue #520) instead of
+                        // leaving an empty browser behind.
                         {
                             let notebook_for_fail = notebook_cb.clone();
                             let sidebar_for_fail = sidebar_cb.clone();
+                            let state_for_fail = Rc::clone(&state_cb);
                             let conn_id_str = connection_id.to_string();
                             widget.connect_initial_load_failed(move |message| {
                                 notebook_for_fail.close_session(session_id);
-                                sidebar_for_fail.update_connection_status(&conn_id_str, "");
-                                crate::toast::show_error_toast_on_active_window(
-                                    &crate::i18n::i18n_f(
+                                sidebar_for_fail.update_connection_status(&conn_id_str, "failed");
+                                super::session_start::report_connection_failure(
+                                    &state_for_fail,
+                                    &notebook_for_fail,
+                                    connection_id,
+                                    Some(&crate::i18n::i18n_f(
                                         "Could not open the page: {}",
                                         &[&message],
-                                    ),
+                                    )),
                                 );
                             });
                         }
@@ -1911,10 +2084,15 @@ impl MainWindow {
                             "Failed to create embedded web widget"
                         );
                         sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
-                        crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
-                            "Failed to open URL: {}",
-                            &[&e.to_string()],
-                        ));
+                        super::session_start::report_connection_failure(
+                            &state_cb,
+                            &notebook_cb,
+                            connection_id,
+                            Some(&crate::i18n::i18n_f(
+                                "Failed to open URL: {}",
+                                &[&e.to_string()],
+                            )),
+                        );
                     }
                 }
             });
@@ -1942,13 +2120,24 @@ impl MainWindow {
             sidebar.update_connection_status(&connection_id.to_string(), "connecting");
             let notebook_cb = notebook.clone();
             let sidebar_cb = sidebar.clone();
+            let state_cb = Rc::clone(state);
             Self::raise_web_socks_tunnel_async(state, &web_config.clone(), move |result| {
+                // Every way this launch can fail ends up in a failure tab
+                // (issue #520).
+                let fail = |reason: &str| {
+                    sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
+                    super::session_start::report_connection_failure(
+                        &state_cb,
+                        &notebook_cb,
+                        connection_id,
+                        Some(reason),
+                    );
+                };
                 let socks_tunnel = match result {
                     Ok(tunnel) => tunnel,
                     Err(msg) => {
                         tracing::error!(connection = %conn_name, error = %msg, "Web SOCKS tunnel failed");
-                        sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
-                        crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
+                        fail(&crate::i18n::i18n_f(
                             "Could not open the SSH tunnel: {}",
                             &[&msg],
                         ));
@@ -1972,8 +2161,7 @@ impl MainWindow {
                         &url,
                         web_config.private_mode,
                     ) else {
-                        sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
-                        crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n(
+                        fail(&crate::i18n::i18n(
                             "This browser can't use a proxy, so the page was not opened. Use a Chromium-based browser, Firefox or the embedded browser.",
                         ));
                         return;
@@ -2047,10 +2235,9 @@ impl MainWindow {
                     }
                     Err(e) => {
                         tracing::error!(browser = %browser, error = %e, "Failed to launch custom browser");
-                        sidebar_cb.update_connection_status(&connection_id.to_string(), "failed");
                         // The tunnel (if any) drops here with `socks_tunnel`, killing
                         // its ssh process — nothing is browsing through it.
-                        crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
+                        fail(&crate::i18n::i18n_f(
                             "Failed to open URL: {}",
                             &[&e.to_string()],
                         ));
@@ -2064,13 +2251,20 @@ impl MainWindow {
         // Reaching this with a proxy means no browser that can use one was found.
         if proxied {
             sidebar.update_connection_status(&connection_id.to_string(), "failed");
-            crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n(
-                "No browser that can use a proxy was found, so the page was not opened. Install Chromium or Firefox, or use the embedded browser.",
-            ));
+            super::session_start::report_connection_failure(
+                state,
+                notebook,
+                connection_id,
+                Some(&crate::i18n::i18n(
+                    "No browser that can use a proxy was found, so the page was not opened. Install Chromium or Firefox, or use the embedded browser.",
+                )),
+            );
             return;
         }
         let launcher = gtk4::UriLauncher::new(&url);
         let sidebar_clone = sidebar.clone();
+        let state_clone = Rc::clone(state);
+        let notebook_clone = notebook.clone();
         launcher.launch(
             gtk4::Window::NONE,
             gtk4::gio::Cancellable::NONE,
@@ -2078,10 +2272,15 @@ impl MainWindow {
                 if let Err(e) = result {
                     tracing::error!(url = %url, error = %e, "Failed to open URL in browser");
                     sidebar_clone.update_connection_status(&connection_id.to_string(), "failed");
-                    crate::toast::show_error_toast_on_active_window(&crate::i18n::i18n_f(
-                        "Failed to open URL: {}",
-                        &[&e.to_string()],
-                    ));
+                    super::session_start::report_connection_failure(
+                        &state_clone,
+                        &notebook_clone,
+                        connection_id,
+                        Some(&crate::i18n::i18n_f(
+                            "Failed to open URL: {}",
+                            &[&e.to_string()],
+                        )),
+                    );
                 } else {
                     tracing::info!("Web bookmark opened in browser");
                     // Clear "connecting" status — Web has no persistent session
@@ -2102,64 +2301,82 @@ impl MainWindow {
         );
     }
 
-    /// Launches a file manager for an `sftp://` URI as a direct
+    /// Launches an SFTP client for an `sftp://` URI as a direct
     /// subprocess so it inherits the ssh-agent socket.
     ///
     /// On KDE, `xdg-open` may route through D-Bus to an
     /// already-running Dolphin that doesn't have our env.
-    /// Launching `dolphin` directly as a child process ensures
+    /// Launching the client directly as a child process ensures
     /// the KIO sftp worker sees the ssh-agent socket.
     ///
-    /// Tries: `dolphin` → `nautilus` → `xdg-open` (last resort).
-    pub(crate) fn sftp_launch_file_manager(uri: &str, agent_socket: Option<&str>) {
-        // On macOS, `open` handles sftp:// URIs natively (delegates to Finder or
-        // a registered SFTP client like Cyberduck/Transmit).
+    /// On Linux: the app the desktop registered for `sftp://`, else the first
+    /// of FileZilla, Dolphin, Nautilus, Caja, Nemo and Thunar on `PATH`; in a
+    /// Flatpak `xdg-open`, which GIO inside the sandbox cannot second-guess
+    /// (see `sftp_linux::linux_client`).
+    ///
+    /// On macOS: the app registered for `sftp://` when it is a file-transfer
+    /// client, else FileZilla (see `sftp_opener`). Returns `false`
+    /// when nothing was started, so the caller can say so.
+    pub(crate) fn sftp_launch_file_manager(uri: &str, agent_socket: Option<&str>) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let mut cmd = std::process::Command::new("open");
-            cmd.arg(uri);
+            use crate::sftp_opener::SftpOpener;
+            let mut cmd = match crate::sftp_opener::choose(uri) {
+                // A registered client such as Cyberduck or Transmit.
+                SftpOpener::Registered => {
+                    let mut cmd = std::process::Command::new("open");
+                    cmd.arg(uri);
+                    cmd
+                }
+                // Run directly rather than through `open -a … --args`, which
+                // drops the arguments when FileZilla is already running.
+                SftpOpener::FileZilla(exe) => {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg(uri);
+                    cmd
+                }
+                SftpOpener::None => {
+                    tracing::warn!(%uri, "No app to open the SFTP URI");
+                    return false;
+                }
+            };
             rustconn_core::sftp::apply_agent_env_with_overrides(&mut cmd, agent_socket, None);
             if cmd.spawn().is_ok() {
-                tracing::info!(%uri, "Launched macOS open for SFTP");
-                return;
+                tracing::info!(%uri, program = ?cmd.get_program(), "Launched SFTP client");
+                return true;
             }
-            tracing::warn!(%uri, "macOS open failed for SFTP URI");
+            tracing::warn!(%uri, "SFTP client failed to start");
+            false
         }
 
-        // Linux: Try dolphin first (KDE)
+        // Linux: the system default, started directly so it inherits the
+        // ssh-agent socket (see `sftp_linux::linux_client`).
         #[cfg(not(target_os = "macos"))]
         {
-            let mut cmd = std::process::Command::new("dolphin");
-            cmd.arg("--new-window").arg(uri);
+            let Some(client) = crate::sftp_linux::linux_client() else {
+                tracing::warn!(%uri, "No SFTP client found for the URI");
+                return false;
+            };
+            let mut cmd = std::process::Command::new(&client.program);
+            cmd.args(&client.args).arg(uri);
             rustconn_core::sftp::apply_agent_env_with_overrides(&mut cmd, agent_socket, None);
             if cmd.spawn().is_ok() {
-                tracing::info!(%uri, "Launched dolphin for SFTP");
-                return;
+                tracing::info!(%uri, program = %client.program.display(), "Launched SFTP client");
+                return true;
             }
-
-            // Try nautilus (GNOME)
-            let mut cmd = std::process::Command::new("nautilus");
-            cmd.args(["--new-window", uri]);
-            rustconn_core::sftp::apply_agent_env_with_overrides(&mut cmd, agent_socket, None);
-            if cmd.spawn().is_ok() {
-                tracing::info!(%uri, "Launched nautilus for SFTP");
-                return;
-            }
-
-            // Last resort — xdg-open
-            let mut cmd = std::process::Command::new("xdg-open");
-            cmd.arg(uri);
-            rustconn_core::sftp::apply_agent_env_with_overrides(&mut cmd, agent_socket, None);
-            if cmd.spawn().is_ok() {
-                tracing::info!(%uri, "Launched xdg-open for SFTP");
-                return;
-            }
-
-            tracing::warn!(
-                %uri,
-                "No file manager found for SFTP URI"
-            );
+            tracing::warn!(%uri, program = %client.program.display(), "SFTP client failed to start");
+            false
         }
+    }
+
+    /// What to tell the user when [`Self::sftp_launch_file_manager`] started
+    /// nothing.
+    fn sftp_no_client_message() -> String {
+        // One line: xgettext keeps the spaces after a `\` continuation, which
+        // Rust drops, so a wrapped msgid would not match at runtime.
+        #[rustfmt::skip]
+        let message = crate::i18n::i18n("No app is available to open SFTP. Install FileZilla or Cyberduck, or turn on \"SFTP via mc\" in Settings.");
+        message
     }
 
     /// Warning shown when the external file-manager path is asked to reach a
@@ -2404,7 +2621,10 @@ impl MainWindow {
                     // so it inherits SSH_AUTH_SOCK. UriLauncher
                     // goes through D-Bus/portal which may not
                     // pass our env to an already-running Dolphin.
-                    Self::sftp_launch_file_manager(&uri, agent_socket.as_deref());
+                    if !Self::sftp_launch_file_manager(&uri, agent_socket.as_deref()) {
+                        toast_cb.show_warning(&Self::sftp_no_client_message());
+                        return;
+                    }
                     if !agent_ok {
                         toast_cb.show_warning(&crate::i18n::i18n(
                             "SSH agent not running — file manager may not authenticate.",
@@ -2508,15 +2728,12 @@ impl MainWindow {
                                 &e.to_string(),
                             );
                         }
-                        if let Some(root) = notebook_clone.widget().root()
-                            && let Some(window) = root.downcast_ref::<gtk4::Window>()
-                        {
-                            crate::toast::show_retry_toast_on_window(
-                                window,
-                                &crate::i18n::i18n("Connection failed. Host unreachable."),
-                                &connection_id.to_string(),
-                            );
-                        }
+                        super::session_start::report_connection_failure(
+                            &state_clone,
+                            &notebook_clone,
+                            connection_id,
+                            Some(&e.to_string()),
+                        );
                     }
                 },
             );
@@ -2673,6 +2890,7 @@ impl MainWindow {
 
             tracing::info!(%base_uri, "SFTP connect: opening file browser");
 
+            let notebook_for_warn = notebook.clone();
             let key_for_add = key_path.clone();
             let agent_for_add = agent_socket.clone();
             crate::utils::spawn_blocking_with_callback(
@@ -2699,7 +2917,12 @@ impl MainWindow {
                     // Launch file manager as a direct subprocess
                     // so it inherits SSH_AUTH_SOCK. UriLauncher
                     // goes through D-Bus which may not pass env.
-                    Self::sftp_launch_file_manager(&uri, agent_socket.as_deref());
+                    if !Self::sftp_launch_file_manager(&uri, agent_socket.as_deref()) {
+                        Self::sftp_warn_on_window(
+                            &notebook_for_warn,
+                            &Self::sftp_no_client_message(),
+                        );
+                    }
                 },
             );
         }
@@ -2744,5 +2967,78 @@ mod browser_tunnel_tests {
         assert!(BrowserTunnelStart::begin(id).is_none());
         drop(callback);
         assert!(BrowserTunnelStart::begin(id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod socks_tunnel_password_tests {
+    use super::socks_tunnel_needs_password_lookup;
+    use rustconn_core::models::{Connection, PasswordSource};
+
+    fn ssh_host(source: PasswordSource) -> Connection {
+        let mut conn = Connection::new_ssh("tunnel".into(), "34.251.109.153".into(), 22);
+        conn.username = Some("alice".into());
+        conn.password_source = source;
+        conn
+    }
+
+    /// The reported bug: a vault password with nothing cached yet (no SSH session
+    /// to the host has run) must be looked up before the first open.
+    #[test]
+    fn saved_password_not_cached_is_looked_up() {
+        for source in [
+            PasswordSource::Vault,
+            PasswordSource::Inherit,
+            PasswordSource::Variable("bastion".into()),
+            PasswordSource::Script("pass show bastion".into()),
+        ] {
+            assert!(
+                socks_tunnel_needs_password_lookup(&ssh_host(source.clone()), false, false),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_password_is_not_looked_up_again() {
+        assert!(!socks_tunnel_needs_password_lookup(
+            &ssh_host(PasswordSource::Vault),
+            true,
+            false
+        ));
+    }
+
+    /// Key and agent hosts keep `BatchMode=yes` and pay no vault call; a Prompt
+    /// host is used from the cache only.
+    #[test]
+    fn key_agent_and_prompt_hosts_are_not_looked_up() {
+        for source in [PasswordSource::None, PasswordSource::Prompt] {
+            assert!(
+                !socks_tunnel_needs_password_lookup(&ssh_host(source.clone()), false, false),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_known_to_have_no_entry_is_not_asked_again() {
+        assert!(!socks_tunnel_needs_password_lookup(
+            &ssh_host(PasswordSource::Vault),
+            false,
+            true
+        ));
+        // The miss record is the vault's only; another source still reads.
+        assert!(socks_tunnel_needs_password_lookup(
+            &ssh_host(PasswordSource::Inherit),
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn host_that_cannot_tunnel_is_not_looked_up() {
+        let mut rdp = Connection::new_rdp("rdp".into(), "10.0.0.5".into(), 3389);
+        rdp.password_source = PasswordSource::Vault;
+        assert!(!socks_tunnel_needs_password_lookup(&rdp, false, false));
     }
 }

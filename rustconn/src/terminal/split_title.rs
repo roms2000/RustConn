@@ -9,10 +9,12 @@
 //!
 //! The title is changed by swapping the session name at its end. Everything in
 //! front of the name — the `[group] ` label, the `●REC` and `⇄ ` markers — is
-//! owned by other features that edit the title in place, so it is kept as is.
-//! The one exception is the View Only eye: it describes a session, so it is
-//! recomputed here for the named session together with the name, and the
-//! split pane headers are told the same state ([`SplitViewOnlyHook`]).
+//! owned by other features that edit the title in place, so it is kept as is,
+//! except a leading 👁 View Only prefix, which is dropped. A split tab's
+//! indicator icon carries its split colour, so the View Only state of the
+//! sessions in it shows on the split pane headers alone, while they are shown;
+//! the headers are told the View Only sessions of the panes from here
+//! ([`SplitViewOnlyHook`]).
 //! The tooltip gains one line listing the panes; it is lifted out and put back
 //! by every tooltip mutator, the same way the working-directory line is. Its
 //! header (name and host) and directory line describe the same session as the
@@ -25,12 +27,27 @@ use std::rc::Rc;
 use libadwaita as adw;
 use uuid::Uuid;
 
-use super::{
-    TerminalNotebook, TerminalSession, VIEW_ONLY_TITLE_MARKER, all_title_markers, tab_title,
-    with_title_marker,
-};
+use rustconn_core::tab_title::{TabTitleContext, session_tab_name, session_tooltip_name};
+
+use super::{TerminalNotebook, TerminalSession, VIEW_ONLY_TITLE_MARKER, tab_title};
 use crate::i18n::i18n;
 use crate::split_view::SplitTitleSource;
+
+/// Resolves what the tab title format needs about a saved connection, by
+/// connection id (issue #597); see `TerminalNotebook::set_tab_title_context_provider`.
+pub(crate) type TabTitleContextProvider =
+    Rc<RefCell<Option<Rc<dyn Fn(Uuid) -> Option<TabTitleContext>>>>>;
+
+/// What a session's tab says about it, from [`TabChrome::session_titles`].
+pub(super) struct SessionTitles {
+    /// The name in the tab title, behind the `[group] ` prefix and the markers.
+    pub(super) tab: String,
+    /// The tooltip header: the name behind the connection's full folder path,
+    /// then the host line, escaped ([`tooltip_header`]).
+    pub(super) header: String,
+    /// The session's tab group.
+    pub(super) group: Option<String>,
+}
 
 /// What a split tab currently derives its title from, per owner session.
 pub(crate) type SplitTabTitles = Rc<RefCell<HashMap<Uuid, SplitTabTitle>>>;
@@ -53,6 +70,13 @@ pub(crate) struct SplitTabTitle {
     owner_header: String,
 }
 
+impl SplitTabTitle {
+    /// The session name currently at the end of the split tab's title.
+    pub(super) fn shown_name(&self) -> String {
+        self.shown_name.clone()
+    }
+}
+
 /// The maps a tab's chrome — title and tooltip — is written from.
 ///
 /// One bundle rather than four parameters, because the tab context menu's
@@ -68,11 +92,82 @@ pub(crate) struct TabChrome {
     /// The session views, renamed for screen readers along with the tab.
     pub(super) terminals: Rc<RefCell<HashMap<Uuid, vte4::Terminal>>>,
     pub(super) session_widgets: Rc<RefCell<HashMap<Uuid, super::SessionWidgetStorage>>>,
-    /// Sessions in View Only, which decide the eye of the named session.
+    /// Sessions in View Only, told to the split pane headers
+    /// ([`SplitViewOnlyHook`]).
     pub(super) view_only_sessions: Rc<RefCell<HashSet<Uuid>>>,
     /// Told the View Only sessions of a split tab's panes, see
     /// [`SplitViewOnlyHook`].
     pub(super) on_split_view_only: SplitViewOnlyHook,
+    /// What the tab title format needs about a session's connection.
+    pub(super) title_context: TabTitleContextProvider,
+}
+
+impl TabChrome {
+    /// The names a session's tab shows, composed by the configured tab title
+    /// format: the one place a tab title and its tooltip header get them, so
+    /// every tab, split tab and moved tab is named alike (issue #597).
+    pub(super) fn session_titles(&self, session_id: Uuid) -> Option<SessionTitles> {
+        let (name, custom_label, connection_id, host, group, title_host) =
+            self.session_info.borrow().get(&session_id).map(|info| {
+                (
+                    info.name.clone(),
+                    info.custom_label,
+                    info.connection_id,
+                    info.host.clone(),
+                    info.tab_group.clone(),
+                    info.title_host.clone(),
+                )
+            })?;
+        // A Local Shell has no saved connection, and keeps its label.
+        let provider = (!connection_id.is_nil())
+            .then(|| self.title_context.borrow().clone())
+            .flatten();
+        let mut context = provider.and_then(|provider| provider(connection_id));
+        // The host the session connected to: resolved at its first title (and
+        // again after an in-place reconnect clears it), then kept, so editing
+        // the connection does not retitle a session still on the old host.
+        if let Some(context) = context.as_mut() {
+            if title_host.is_some() {
+                context.host = title_host;
+            } else if let Some(resolved) = context.host.clone()
+                // `try_`: a caller may hold the map for reading; the host is
+                // then stored at the next retitle.
+                && let Ok(mut info_map) = self.session_info.try_borrow_mut()
+                && let Some(info) = info_map.get_mut(&session_id)
+            {
+                info.title_host = Some(resolved);
+            }
+        }
+        Some(SessionTitles {
+            tab: session_tab_name(&name, custom_label, context.as_ref()),
+            header: tooltip_header(
+                &session_tooltip_name(&name, context.as_ref()),
+                host.as_deref(),
+            ),
+            group,
+        })
+    }
+}
+
+/// `tooltip` with its header — the name and host lines — replaced by `header`.
+///
+/// The group, broadcast, panes and directory lines after it are kept in their
+/// order, so a retitle never drops what other features put there.
+#[must_use]
+pub(super) fn with_tooltip_header(tooltip: &str, header: &str) -> String {
+    let (without_cwd, cwd) = TerminalNotebook::split_cwd_line(tooltip);
+    let (without_panes, panes) = split_panes_line(&without_cwd);
+    let rest = without_panes
+        .find("\n[")
+        .map_or("", |end| &without_panes[end..]);
+    let mut out = format!("{header}{rest}");
+    if let Some(panes) = panes {
+        out.push_str(&panes);
+    }
+    if let Some(cwd) = cwd {
+        out.push_str(&cwd);
+    }
+    out
 }
 
 /// Told a session's new name after a rename, so whatever else shows it — the
@@ -80,9 +175,9 @@ pub(crate) struct TabChrome {
 pub(crate) type SessionRelabelHook = Rc<RefCell<Option<Rc<dyn Fn(Uuid, &str)>>>>;
 
 /// Told, for the split tab of an owner session, which of its displayed
-/// sessions are View Only, every time the tab's title is re-derived — so the
-/// pane headers draw the same eye the tab title does for the focused pane.
-/// An empty list clears every pane's eye.
+/// sessions are View Only, every time the tab's title is re-derived, so each
+/// pane header draws the eye of the session it shows. An empty list clears
+/// every pane's eye.
 pub(crate) type SplitViewOnlyHook = Rc<RefCell<Option<Rc<dyn Fn(Uuid, &[Uuid])>>>>;
 
 /// Picks the session a split tab is named after.
@@ -113,29 +208,23 @@ pub fn replace_title_name(title: &str, shown: &str, name: &str) -> Option<String
 /// The title of a split tab once it names `name`, the named session.
 ///
 /// The name at the end replaces `shown`; a title rebuilt elsewhere, which no
-/// longer ends with `shown`, is recomposed from the name and group. The View
-/// Only eye then follows the named session (`view_only`), so the name and the
-/// eye always describe the same session: it appears when focus moves to a
-/// View Only pane and goes when focus moves away. Every other leading marker
-/// is kept as it is.
+/// longer ends with `shown`, is recomposed from the name and group. A leading
+/// 👁 View Only prefix is dropped: a split tab shows the View Only state on its
+/// pane headers, while they are shown, and not in the title (its indicator icon
+/// carries the split colour). Every other leading marker is kept as it is.
 #[must_use]
-pub fn split_tab_title(
-    title: &str,
-    shown: &str,
-    name: &str,
-    group: Option<&str>,
-    view_only: bool,
-) -> String {
+pub fn split_tab_title(title: &str, shown: &str, name: &str, group: Option<&str>) -> String {
     let swapped = replace_title_name(title, shown, name).unwrap_or_else(|| {
         tracing::debug!("split title: title was rebuilt elsewhere, recomposing it");
         tab_title(name, group)
     });
-    with_title_marker(
-        &swapped,
-        VIEW_ONLY_TITLE_MARKER,
-        view_only,
-        &all_title_markers(),
-    )
+    // A legacy 👁 prefix from before the emoji was retired does not survive a
+    // swap; every other leading marker (broadcast, shared, …) is preserved.
+    let mut swapped = swapped;
+    while let Some(rest) = swapped.strip_prefix(VIEW_ONLY_TITLE_MARKER) {
+        swapped = rest.to_string();
+    }
+    swapped
 }
 
 /// The session a tab is named after: for a split tab, the one [`title_session`]
@@ -299,6 +388,12 @@ impl TerminalNotebook {
             self.clear_split_tab_title(source.owner);
             return;
         }
+        // Composed before the map is borrowed for writing: it reads the session
+        // metadata and asks the window for the connection's folders.
+        let owner_name = self
+            .tab_chrome()
+            .session_titles(source.owner)
+            .map(|titles| titles.tab);
         {
             let mut titles = self.split_tab_titles.borrow_mut();
             if let Some(entry) = titles.get_mut(&source.owner) {
@@ -308,12 +403,7 @@ impl TerminalNotebook {
                 // The first time the layout is reported, the title still ends
                 // with the owner's own name and the tooltip starts with the
                 // owner's own header; both are kept to be put back later.
-                let Some(shown_name) = self
-                    .session_info
-                    .borrow()
-                    .get(&source.owner)
-                    .map(|info| info.name.clone())
-                else {
+                let Some(shown_name) = owner_name else {
                     return;
                 };
                 let owner_header = self
@@ -350,6 +440,7 @@ impl TerminalNotebook {
             session_widgets: Rc::clone(&self.session_widgets),
             view_only_sessions: Rc::clone(&self.view_only_sessions),
             on_split_view_only: Rc::clone(&self.on_split_view_only),
+            title_context: Rc::clone(&self.tab_title_context),
         }
     }
 
@@ -440,27 +531,25 @@ impl TerminalNotebook {
         let Some(page) = page else {
             return;
         };
-        let Some((name, host, group)) = self
-            .session_info
-            .borrow()
-            .get(&owner)
-            .map(|info| (info.name.clone(), info.host.clone(), info.tab_group.clone()))
+        let Some(SessionTitles {
+            tab: name,
+            header: own_header,
+            group,
+        }) = self.tab_chrome().session_titles(owner)
         else {
             return;
         };
         let header = if entry.owner_header.is_empty() {
-            tooltip_header(&name, host.as_deref())
+            own_header
         } else {
             entry.owner_header
         };
         let cwd = self.session_cwd.borrow().get(&owner).cloned();
-        let view_only = self.is_view_only_session(owner);
         Self::set_split_tab_chrome(
             &page,
             &entry.shown_name,
             &name,
             group.as_deref(),
-            view_only,
             &SplitTooltip {
                 header: &header,
                 panes_line: None,
@@ -469,49 +558,28 @@ impl TerminalNotebook {
         );
     }
 
-    /// The name at the end of a split tab's title, when the tab is titled as one.
-    ///
-    /// Callers that recompose a title from scratch use it in place of the
-    /// owner's own name, so the composed title still names the focused pane.
-    pub(super) fn split_tab_shown_name(&self, owner: Uuid) -> Option<String> {
-        self.split_tab_titles
-            .borrow()
-            .get(&owner)
-            .map(|entry| entry.shown_name.clone())
-    }
-
     /// Re-applies every split tab affected by a session's new name.
     ///
-    /// `session_id` has just been relabelled. If it owns a split tab whose title
-    /// was rebuilt from scratch with the new label, that label is now what ends
-    /// the title. Every split tab that shows the session, as owner or in a pane,
-    /// is then re-derived, so the title and the panes line carry the new name.
-    /// A session whose working directory changed is re-derived the same way
-    /// (`retitled_owner_label` is `None` then), since the tooltip shows the
-    /// named session's directory.
+    /// `session_id` has just been retitled. If it owns a split tab,
+    /// `owner_header` is its own new tooltip header, the one put back when the
+    /// split ends. Every split tab that shows the session, as owner or in a
+    /// pane, is then re-derived, so the title and the panes line carry the new
+    /// name. A session whose working directory changed is re-derived the same
+    /// way (`owner_header` is `None` then), since the tooltip shows the named
+    /// session's directory.
     ///
     /// Returns whether any split tab shows the session.
     pub(super) fn refresh_split_tabs_for(
         chrome: &TabChrome,
         session_id: Uuid,
-        retitled_owner_label: Option<&str>,
+        owner_header: Option<&str>,
     ) -> bool {
         let owners: Vec<Uuid> = {
             let mut titles = chrome.split_tab_titles.borrow_mut();
-            if let Some(label) = retitled_owner_label
+            if let Some(header) = owner_header
                 && let Some(entry) = titles.get_mut(&session_id)
             {
-                label.clone_into(&mut entry.shown_name);
-                // The owner's tooltip was rebuilt with the new label too, so
-                // that is the header to put back when the split ends.
-                if let Some(tooltip) = chrome
-                    .sessions
-                    .borrow()
-                    .get(&session_id)
-                    .and_then(adw::TabPage::tooltip)
-                {
-                    entry.owner_header = split_header(&tooltip).0;
-                }
+                header.clone_into(&mut entry.owner_header);
             }
             titles
                 .iter()
@@ -543,32 +611,30 @@ impl TerminalNotebook {
             return;
         };
         let target = title_session(owner, entry.focused, &entry.displayed);
-        let (name, host, group, names) = {
-            let info = chrome.session_info.borrow();
-            let Some((name, host)) = info
-                .get(&target)
-                .map(|session| (session.name.clone(), session.host.clone()))
-            else {
-                tracing::debug!(%owner, %target, "split title: named session has no info");
-                return;
-            };
-            let group = info
-                .get(&owner)
-                .and_then(|session| session.tab_group.clone());
-            let names: Vec<String> = entry
-                .displayed
-                .iter()
-                .filter_map(|id| info.get(id).map(|session| session.name.clone()))
-                .collect();
-            (name, host, group, names)
+        // The focused pane's session is named by the same tab title format as
+        // any tab (issue #597), and so are the sessions on the panes line.
+        let Some(SessionTitles {
+            tab: name, header, ..
+        }) = chrome.session_titles(target)
+        else {
+            tracing::debug!(%owner, %target, "split title: named session has no info");
+            return;
         };
+        let group = chrome
+            .session_info
+            .borrow()
+            .get(&owner)
+            .and_then(|session| session.tab_group.clone());
+        let names: Vec<String> = entry
+            .displayed
+            .iter()
+            .filter_map(|id| chrome.session_titles(*id).map(|titles| titles.tab))
+            .collect();
         if let Some(stored) = chrome.split_tab_titles.borrow_mut().get_mut(&owner) {
             stored.shown_name.clone_from(&name);
         }
         let panes_line = panes_tooltip_line(&names);
-        let header = tooltip_header(&name, host.as_deref());
         let cwd = chrome.session_cwd.borrow().get(&target).cloned();
-        let view_only = chrome.view_only_sessions.borrow().contains(&target);
         // Set last and outside every borrow: the setters emit `notify`, and the
         // window title follows the tab title from that signal.
         Self::set_split_tab_chrome(
@@ -576,7 +642,6 @@ impl TerminalNotebook {
             &entry.shown_name,
             &name,
             group.as_deref(),
-            view_only,
             &SplitTooltip {
                 header: &header,
                 panes_line: panes_line.as_deref(),
@@ -588,19 +653,18 @@ impl TerminalNotebook {
         Self::notify_split_view_only(chrome, owner, &entry.displayed);
     }
 
-    /// Puts `name` at the end of a tab title in place of `shown`, gives the
-    /// title the named session's View Only eye ([`split_tab_title`]) and
-    /// rebuilds the session-describing parts of its tooltip from `tooltip`.
+    /// Puts `name` at the end of a tab title in place of `shown`
+    /// ([`split_tab_title`]) and rebuilds the session-describing parts of its
+    /// tooltip from `tooltip`.
     fn set_split_tab_chrome(
         page: &adw::TabPage,
         shown: &str,
         name: &str,
         group: Option<&str>,
-        view_only: bool,
         tooltip: &SplitTooltip<'_>,
     ) {
         let title = page.title().to_string();
-        let new_title = split_tab_title(&title, shown, name, group, view_only);
+        let new_title = split_tab_title(&title, shown, name, group);
         if new_title != title {
             page.set_title(&new_title);
         }
@@ -627,53 +691,52 @@ mod tests {
     };
     use crate::terminal::TerminalNotebook;
 
-    /// The tab title's eye follows the focused pane, like its name: focus on a
-    /// View Only guest adds it, focus back on the owner takes it away, and the
-    /// other markers stay put (PR #455 follow-up).
+    /// The split tab title swaps the focused pane's name in place, and stays
+    /// free of marker emoji: in a split the View Only state lives on the pane
+    /// headers, not in the title (the 👁 prefix is retired).
     #[test]
-    fn the_tab_title_eye_follows_the_focused_session() {
+    fn the_split_tab_title_swaps_the_name_without_marker_emoji() {
         let owner = Uuid::new_v4();
         let guest = Uuid::new_v4();
         let displayed = [owner, guest];
-        let view_only = |id: Uuid| id == guest;
         let names = |id: Uuid| if id == owner { "server_A" } else { "server_B" };
 
-        // Focus moves to the View Only guest.
+        // Focus moves to the guest, whose name replaces the owner's — even
+        // when a retitled title carries an old 👁 prefix, which is stripped.
         let focused = title_session(owner, Some(guest), &displayed);
         let title = split_tab_title(
             "⇄ [Prod] server_A",
             "server_A",
             names(focused),
             Some("Prod"),
-            view_only(focused),
         );
-        assert_eq!(title, "\u{1F441}\u{FE0F} ⇄ [Prod] server_B");
+        assert_eq!(title, "⇄ [Prod] server_B");
 
-        // Focus moves back to the owner, which is not View Only.
+        // Focus moves back to the owner.
         let focused = title_session(owner, Some(owner), &displayed);
+        let title = split_tab_title(&title, "server_B", names(focused), Some("Prod"));
+        assert_eq!(title, "⇄ [Prod] server_A");
+
+        // A legacy 👁 prefix does not survive a swap: the emoji is retired.
         let title = split_tab_title(
-            &title,
-            "server_B",
+            "\u{1F441}\u{FE0F} ⇄ [Prod] server_A",
+            "server_A",
             names(focused),
             Some("Prod"),
-            view_only(focused),
         );
         assert_eq!(title, "⇄ [Prod] server_A");
     }
 
-    /// An owner that is View Only loses the eye while a guest is focused and
-    /// gets it back with focus; a rebuilt title is recomposed with the eye.
+    /// A rebuilt title drops a legacy 👁 prefix too: in a split the View Only
+    /// state shows on the pane headers, never in the title.
     #[test]
-    fn a_view_only_owner_shows_the_eye_only_while_focused() {
-        let title = split_tab_title("\u{1F441}\u{FE0F} web", "web", "db", None, false);
+    fn rebuilt_titles_strip_a_legacy_view_only_emoji() {
+        let title = split_tab_title("\u{1F441}\u{FE0F} web", "web", "db", None);
         assert_eq!(title, "db");
+        assert_eq!(split_tab_title(&title, "db", "web", None), "web");
         assert_eq!(
-            split_tab_title(&title, "db", "web", None, true),
-            "\u{1F441}\u{FE0F} web"
-        );
-        assert_eq!(
-            split_tab_title("something else", "web", "db", Some("g"), true),
-            "\u{1F441}\u{FE0F} [g] db"
+            split_tab_title("something else", "web", "db", Some("g")),
+            "[g] db"
         );
     }
 
@@ -932,5 +995,64 @@ mod tests {
         assert_eq!(without, "server_A\n[Prod]");
         assert_eq!(line.as_deref(), Some("\nPanes: server_A, server_B"));
         assert_eq!(split_panes_line("server_A\n[Prod]").1, None);
+    }
+
+    /// Under **Connection name / Host name** a tab names the host its session
+    /// connected to (issue #597): an edited host, or a later `@ask:` answer,
+    /// does not retitle it until an in-place reconnect dials the new one.
+    #[test]
+    fn the_host_title_keeps_the_host_the_session_connected_to() {
+        use rustconn_core::config::TabTitleFormat;
+        use rustconn_core::tab_title::TabTitleContext;
+
+        let session_id = Uuid::new_v4();
+        let info = crate::terminal::TerminalSession {
+            id: session_id,
+            connection_id: Uuid::new_v4(),
+            name: "PVE".to_owned(),
+            custom_label: false,
+            protocol: "ssh".to_owned(),
+            is_embedded: true,
+            host: None,
+            log_file: None,
+            history_entry_id: None,
+            tab_group: None,
+            tab_color_index: None,
+            connected_at: chrono::Utc::now(),
+            reconnected_at: None,
+            title_host: None,
+        };
+        let chrome = super::TabChrome {
+            sessions: Rc::default(),
+            session_info: Rc::new(RefCell::new(HashMap::from([(session_id, info)]))),
+            split_tab_titles: Rc::default(),
+            session_cwd: Rc::default(),
+            on_session_relabelled: Rc::default(),
+            terminals: Rc::default(),
+            session_widgets: Rc::default(),
+            view_only_sessions: Rc::default(),
+            on_split_view_only: Rc::default(),
+            title_context: Rc::default(),
+        };
+        // What the saved connection resolves to right now.
+        let saved_host = Rc::new(RefCell::new("10.0.0.5".to_owned()));
+        let provider_host = Rc::clone(&saved_host);
+        *chrome.title_context.borrow_mut() = Some(Rc::new(move |_| {
+            Some(TabTitleContext {
+                format: TabTitleFormat::Host,
+                folders: Vec::new(),
+                host: Some(provider_host.borrow().clone()),
+            })
+        }));
+        let tab = |chrome: &super::TabChrome| chrome.session_titles(session_id).map(|t| t.tab);
+
+        assert_eq!(tab(&chrome).as_deref(), Some("PVE / 10.0.0.5"));
+        *saved_host.borrow_mut() = "10.0.0.9".to_owned();
+        assert_eq!(tab(&chrome).as_deref(), Some("PVE / 10.0.0.5"));
+        // An in-place reconnect clears the stored host (`prepare_for_reconnect`).
+        if let Some(info) = chrome.session_info.borrow_mut().get_mut(&session_id) {
+            info.title_host = None;
+        }
+        assert_eq!(tab(&chrome).as_deref(), Some("PVE / 10.0.0.9"));
     }
 }

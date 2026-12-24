@@ -11,7 +11,7 @@ use rustconn_core::monitoring::{
 use crate::cli::{MonitorCommands, OutputFormat};
 use crate::color;
 use crate::error::CliError;
-use crate::util::{create_config_manager, find_connection};
+use crate::util::{connections_to_edit, create_config_manager, find_connection};
 
 /// Monitor command dispatcher
 ///
@@ -47,9 +47,7 @@ pub(super) fn cmd_monitor(
 fn cmd_monitor_reset(config_path: Option<&Path>, name: &str) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = connections_to_edit(&config_manager)?;
 
     let conn_id = find_connection(&connections, name)?.id;
     let target = connections
@@ -63,9 +61,7 @@ fn cmd_monitor_reset(config_path: Option<&Path>, name: &str) -> Result<(), CliEr
         return Ok(());
     }
 
-    config_manager
-        .save_connections(&connections)
-        .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+    loaded.save(&config_manager, &connections)?;
 
     println!(
         "{}Reset{} monitoring for connection '{}': it follows the global setting now.",
@@ -80,9 +76,7 @@ fn cmd_monitor_reset(config_path: Option<&Path>, name: &str) -> Result<(), CliEr
 fn cmd_monitor_reset_all(config_path: Option<&Path>) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = connections_to_edit(&config_manager)?;
 
     let mut reset = 0_usize;
     for conn in &mut connections {
@@ -92,9 +86,7 @@ fn cmd_monitor_reset_all(config_path: Option<&Path>) -> Result<(), CliError> {
     }
 
     if reset > 0 {
-        config_manager
-            .save_connections(&connections)
-            .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+        loaded.save(&config_manager, &connections)?;
     }
 
     println!(
@@ -123,9 +115,7 @@ fn cmd_monitor_enable(
 ) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = connections_to_edit(&config_manager)?;
 
     let conn = find_connection(&connections, name)?;
     let conn_id = conn.id;
@@ -142,9 +132,7 @@ fn cmd_monitor_enable(
     });
     target.touch();
 
-    config_manager
-        .save_connections(&connections)
-        .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+    loaded.save(&config_manager, &connections)?;
 
     let interval_msg = interval
         .map(|i| format!(" (interval: {i}s)"))
@@ -164,9 +152,7 @@ fn cmd_monitor_enable(
 fn cmd_monitor_disable(config_path: Option<&Path>, name: &str) -> Result<(), CliError> {
     let config_manager = create_config_manager(config_path)?;
 
-    let mut connections = config_manager
-        .load_connections()
-        .map_err(|e| CliError::Config(format!("Failed to load connections: {e}")))?;
+    let (mut connections, loaded) = connections_to_edit(&config_manager)?;
 
     let conn = find_connection(&connections, name)?;
     let conn_id = conn.id;
@@ -183,9 +169,7 @@ fn cmd_monitor_disable(config_path: Option<&Path>, name: &str) -> Result<(), Cli
     });
     target.touch();
 
-    config_manager
-        .save_connections(&connections)
-        .map_err(|e| CliError::Config(format!("Failed to save connections: {e}")))?;
+    loaded.save(&config_manager, &connections)?;
 
     println!(
         "{}Disabled{} monitoring for connection '{}'.",
@@ -242,6 +226,20 @@ fn metrics_view(conn: &Connection, global: &MonitoringSettings) -> MetricsView {
     }
 }
 
+/// One connection's monitoring configuration in the shape `monitor metrics
+/// --format json` prints.
+pub(super) fn metrics_json(conn: &Connection, global: &MonitoringSettings) -> serde_json::Value {
+    let view = metrics_view(conn, global);
+    serde_json::json!({
+        "connection": conn.name,
+        "monitoring_enabled": view.enabled,
+        "interval_secs": view.interval,
+        "config_source": view.config_source(),
+        "override": override_name(view.choice),
+        "effective_interval_secs": view.effective_interval,
+    })
+}
+
 /// Show the effective monitoring configuration for a connection (no live metrics)
 fn cmd_monitor_metrics(
     config_path: Option<&Path>,
@@ -270,14 +268,7 @@ fn cmd_monitor_metrics(
 
     match format {
         OutputFormat::Json => {
-            let output = serde_json::json!({
-                "connection": conn.name,
-                "monitoring_enabled": enabled,
-                "interval_secs": interval,
-                "config_source": config_source,
-                "override": override_name(choice),
-                "effective_interval_secs": effective_interval,
-            });
+            let output = metrics_json(conn, global);
             let json = serde_json::to_string_pretty(&output)
                 .map_err(|e| CliError::Config(format!("JSON serialization failed: {e}")))?;
             println!("{json}");

@@ -62,6 +62,18 @@ pub fn configure_terminal_with_settings(terminal: &Terminal, settings: &Terminal
     // the output stream, which has no `TerminalSettings` of its own.
     super::osc52::set_enabled(settings.allow_osc52_clipboard);
 
+    // Wheel → PageUp/PageDown on full-screen programs (Windows ConPTY
+    // agents, less, pagers). A global like the flags above: the handler
+    // re-checks it per event, so a Preferences change applies to sessions
+    // that are already open.
+    super::wheel_paging::set_enabled(settings.wheel_pages_on_alt_screen);
+
+    // Stripping application mouse capture from the output stream. A global
+    // like the OSC 52 flag above: the filter that reads it runs on the output
+    // stream with no `TerminalSettings` at hand, and a Preferences change
+    // applies to the streams that are already running.
+    super::mouse_capture::set_enabled(settings.disable_app_mouse_capture);
+
     // Plain right-click menu override while a program captures mouse events.
     // Recorded as a global for the same reason as the flags above: the gesture
     // that reads it fires per press with no `TerminalSettings` at hand, so a
@@ -81,6 +93,11 @@ pub fn configure_terminal_with_settings(terminal: &Terminal, settings: &Terminal
     // Keyboard shortcuts (Copy/Paste + font zoom)
     setup_keyboard_shortcuts(terminal);
     setup_font_zoom(terminal);
+
+    // Wheel → PageUp/PageDown on full-screen programs. Attached per
+    // configure call like the font zoom controller above; the handler
+    // re-checks the setting per event.
+    super::wheel_paging::setup_wheel_paging(terminal);
 
     // macOS: Option key composed text handler (when option_is_meta is false)
     #[cfg(target_os = "macos")]
@@ -194,7 +211,71 @@ fn setup_copy_on_select(terminal: &Terminal) {
     });
 }
 
-/// Sets up keyboard shortcuts for copy/paste.
+/// A clipboard shortcut the terminal handles itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardShortcut {
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Which clipboard shortcut, if any, `key` (already Latin, lowercase) with
+/// `state` is.
+///
+/// Everywhere: `Ctrl+Shift+C` / `Ctrl+Shift+V`, the terminal convention that
+/// leaves `Ctrl+C` and `Ctrl+V` to the remote program. On macOS also the
+/// platform's own `⌘C`, `⌘V` and `⌘A`: GDK reports the Command key as
+/// `META_MASK`, and Command never reaches a remote program anyway, so those
+/// keys did nothing at all in a session.
+fn clipboard_shortcut(key: char, state: gdk::ModifierType) -> Option<ClipboardShortcut> {
+    let ctrl_shift = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
+    if state.contains(ctrl_shift) {
+        return match key {
+            'c' => Some(ClipboardShortcut::Copy),
+            'v' => Some(ClipboardShortcut::Paste),
+            _ => None,
+        };
+    }
+    let command = state.contains(gdk::ModifierType::META_MASK)
+        && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK);
+    if cfg!(target_os = "macos") && command {
+        return match key {
+            'c' => Some(ClipboardShortcut::Copy),
+            'v' => Some(ClipboardShortcut::Paste),
+            'a' => Some(ClipboardShortcut::SelectAll),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// The CUA paste key: `Shift+Insert` pastes the clipboard.
+///
+/// VTE would take `Shift+Insert` itself and paste the *primary* selection,
+/// not the clipboard that `Ctrl+Insert` (and every other copy here) fills, and
+/// it would skip the multi-line paste confirmation. `Ctrl+Insert` is left to
+/// VTE, which already copies to the clipboard on it.
+///
+/// Handled here on the terminal, not as a window accelerator: an accelerator
+/// would also take the key from embedded RDP, VNC and Web sessions, whose
+/// remote side needs it.
+fn insert_clipboard_shortcut(key: gdk::Key, state: gdk::ModifierType) -> Option<ClipboardShortcut> {
+    // Not `KP_Insert`: with NumLock on, Shift+Numpad0 reports it and must keep
+    // typing 0.
+    if key != gdk::Key::Insert {
+        return None;
+    }
+    let held = state
+        & (gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::SHIFT_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::META_MASK);
+    (held == gdk::ModifierType::SHIFT_MASK).then_some(ClipboardShortcut::Paste)
+}
+
+/// Sets up keyboard shortcuts for copy/paste (see [`clipboard_shortcut`] and
+/// [`insert_clipboard_shortcut`]).
 ///
 /// The pressed key is translated to its Latin equivalent before matching.
 /// GDK reports `keyval` according to the *active* layout, so `Ctrl+Shift+C`
@@ -210,24 +291,33 @@ fn setup_keyboard_shortcuts(terminal: &Terminal) {
     controller.connect_key_pressed(move |_, key, keycode, state| {
         // Kept in keyboard passthrough on purpose: a terminal cannot carry the
         // Shift, so the session would receive a plain Ctrl+C or Ctrl+V.
-        let mask = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
-        if state.contains(mask) {
-            let latin = crate::utils::latin_keyval(key, keycode);
-            match latin.to_unicode().map(|c| c.to_ascii_lowercase()) {
-                Some('c') => {
-                    if let Some(text) = term.text_selected(vte4::Format::Text) {
-                        term.display().clipboard().set_text(&text);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                Some('v') => {
-                    super::safe_paste::paste_into_terminal(&term);
-                    return glib::Propagation::Stop;
-                }
-                _ => (),
+        let shortcut = if let Some(shortcut) = insert_clipboard_shortcut(key, state) {
+            shortcut
+        } else {
+            // Every other shortcut needs Ctrl or Command: skip the layout lookup
+            // for the plain keystrokes that make up nearly all terminal input.
+            if !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
+                return glib::Propagation::Proceed;
             }
+            let latin = crate::utils::latin_keyval(key, keycode);
+            let Some(shortcut) = latin
+                .to_unicode()
+                .and_then(|c| clipboard_shortcut(c.to_ascii_lowercase(), state))
+            else {
+                return glib::Propagation::Proceed;
+            };
+            shortcut
+        };
+        match shortcut {
+            ClipboardShortcut::Copy => {
+                if let Some(text) = term.text_selected(vte4::Format::Text) {
+                    term.display().clipboard().set_text(&text);
+                }
+            }
+            ClipboardShortcut::Paste => super::safe_paste::paste_into_terminal(&term),
+            ClipboardShortcut::SelectAll => term.select_all(),
         }
-        glib::Propagation::Proceed
+        glib::Propagation::Stop
     });
     terminal.add_controller(controller);
 }
@@ -243,6 +333,23 @@ thread_local! {
     /// save; read by the gesture in `setup_context_menu`.
     static RIGHT_CLICK_MENU_WHEN_CAPTURED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// MIME types of the "Copy as HTML" clipboard offer, richest first.
+/// The largest selection, in bytes of text, whose HTML is kept after VTE clears
+/// the selection. Bigger selections need the selection to still be live.
+const HTML_FALLBACK_MAX_BYTES: usize = 32 * 1024;
+
+const HTML_CLIPBOARD_MIME: &str = "text/html";
+const PLAIN_CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
+
+/// A clipboard offer of one selection in two forms: HTML for rich targets and
+/// plain text for the rest, so a paste into an editor still works.
+fn html_clipboard_content(html: &str, text: &str) -> gdk::ContentProvider {
+    gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_bytes(HTML_CLIPBOARD_MIME, &glib::Bytes::from(html.as_bytes())),
+        gdk::ContentProvider::for_bytes(PLAIN_CLIPBOARD_MIME, &glib::Bytes::from(text.as_bytes())),
+    ])
 }
 
 /// Sets up context menu using VTE's native `set_context_menu_model` API.
@@ -307,12 +414,30 @@ pub(crate) fn setup_context_menu(
     // Snapshot selection whenever it changes (including when it appears
     // and when VTE clears it on right-click).
     let sel = last_selection.clone();
+    let last_html: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let sel_html = last_html.clone();
     let term_sel = terminal.clone();
     terminal.connect_selection_changed(move |_| {
         if term_sel.has_selection() {
             *sel.borrow_mut() = term_sel
                 .text_selected(vte4::Format::Text)
                 .map(|s| s.to_string());
+            // Copy as HTML renders the HTML itself while the selection is
+            // live. Only a small selection is also kept as HTML, for the case
+            // VTE clears it before the menu item is chosen; the HTML of a
+            // large one (ten times the text) is never rendered here, and a
+            // drag does not pay for it at every step.
+            let small = sel
+                .borrow()
+                .as_deref()
+                .is_some_and(|text| text.len() <= HTML_FALLBACK_MAX_BYTES);
+            *sel_html.borrow_mut() = if small {
+                term_sel
+                    .text_selected(vte4::Format::Html)
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
         }
         // When selection is cleared we intentionally keep the cached
         // value so the Copy action can still use it.
@@ -325,11 +450,23 @@ pub(crate) fn setup_context_menu(
     let reconnect_item = VteReconnectItem::new(reconnect);
     menu.append_section(None, &reconnect_item.section);
     let clipboard_section = gio::Menu::new();
-    clipboard_section.append(Some(&crate::i18n::i18n("Copy")), Some("terminal.copy"));
-    clipboard_section.append(Some(&crate::i18n::i18n("Paste")), Some("terminal.paste"));
+    clipboard_section.append_item(&menu_item_with_accel(
+        &crate::i18n::i18n("Copy"),
+        "terminal.copy",
+        "win.copy",
+    ));
+    clipboard_section.append_item(&menu_item_with_accel(
+        &crate::i18n::i18n("Paste"),
+        "terminal.paste",
+        "win.paste",
+    ));
     clipboard_section.append(
         Some(&crate::i18n::i18n("Select All")),
         Some("terminal.select-all"),
+    );
+    clipboard_section.append(
+        Some(&crate::i18n::i18n("Copy as HTML")),
+        Some("terminal.copy-html"),
     );
     clipboard_section.append(
         Some(&crate::i18n::i18n("Save Selection as Snippet…")),
@@ -372,6 +509,40 @@ pub(crate) fn setup_context_menu(
         }
     });
     action_group.add_action(&action_copy);
+
+    // Copy as HTML (#598): the selection with its colours and styles for a
+    // document or a chat, plus the plain text for editors that take no HTML.
+    let term_html = terminal.clone();
+    let sel_plain = last_selection.clone();
+    let action_copy_html = gio::SimpleAction::new("copy-html", None);
+    action_copy_html.connect_activate(move |_, _| {
+        let live = term_html.has_selection();
+        let html = if live {
+            term_html
+                .text_selected(vte4::Format::Html)
+                .map(|s| s.to_string())
+        } else {
+            None
+        }
+        .or_else(|| last_html.borrow_mut().take());
+        let text = if live {
+            term_html
+                .text_selected(vte4::Format::Text)
+                .map(|s| s.to_string())
+        } else {
+            None
+        }
+        .or_else(|| sel_plain.borrow().clone());
+        if let (Some(html), Some(text)) = (html, text)
+            && let Err(e) = term_html
+                .display()
+                .clipboard()
+                .set_content(Some(&html_clipboard_content(&html, &text)))
+        {
+            tracing::warn!("Copy as HTML failed: {e}");
+        }
+    });
+    action_group.add_action(&action_copy_html);
 
     let term_paste = terminal.clone();
     let action_paste = gio::SimpleAction::new("paste", None);
@@ -502,6 +673,25 @@ pub(crate) fn setup_context_menu(
     Some(reconnect_item)
 }
 
+/// A terminal-menu entry that runs `action` and shows the key bound to the
+/// window action `accel_action`.
+///
+/// The entry's own action lives in the terminal's `terminal.*` group, which GTK
+/// has no accelerator for, so the key is read from the application and set as
+/// the item's `accel` attribute, which the popover draws at the right. Read when
+/// the terminal is built: a key changed in Settings shows on terminals opened
+/// afterwards. An action with no key bound gets a plain entry.
+fn menu_item_with_accel(label: &str, action: &str, accel_action: &str) -> gtk4::gio::MenuItem {
+    let item = gtk4::gio::MenuItem::new(Some(label), Some(action));
+    let accel = gtk4::gio::Application::default()
+        .and_downcast::<gtk4::Application>()
+        .and_then(|app| app.accels_for_action(accel_action).into_iter().next());
+    if let Some(accel) = accel {
+        item.set_attribute_value("accel", Some(&accel.as_str().to_variant()));
+    }
+    item
+}
+
 /// The **Reconnect** entry at the head of a terminal's right-click menu.
 ///
 /// Offered only while the session has ended, so a live session's menu is the
@@ -533,10 +723,11 @@ impl VteReconnectItem {
     pub(crate) fn set_offered(&self, offered: bool) {
         if offered {
             if self.section.n_items() == 0 {
-                self.section.append(
-                    Some(&crate::i18n::i18n("Reconnect")),
-                    Some("terminal.reconnect"),
-                );
+                self.section.append_item(&menu_item_with_accel(
+                    &crate::i18n::i18n("Reconnect"),
+                    "terminal.reconnect",
+                    "win.reconnect-pane",
+                ));
             }
         } else {
             self.section.remove_all();
@@ -556,8 +747,8 @@ pub const SNIPPET_INLINE_LIMIT: usize = 5;
 ///
 /// - ≤ `SNIPPET_INLINE_LIMIT` snippets → each shown as a direct menu item
 ///   with action `win.run-snippet-direct('uuid')`.
-/// - More than limit → single "Execute Snippet…" item opening the picker.
-/// - No snippets → single "Execute Snippet…" item (opens manager).
+/// - Always, last → an "Execute Snippet…" item opening the picker (which says
+///   so when there are no snippets).
 pub fn rebuild_snippet_menu_section(
     section: &gtk4::gio::Menu,
     state: &crate::state::SharedAppState,
@@ -571,19 +762,20 @@ pub fn rebuild_snippet_menu_section(
         .filter(|s| s.target.is_terminal_compatible())
         .collect();
 
-    if snippets.len() <= SNIPPET_INLINE_LIMIT && !snippets.is_empty() {
+    if snippets.len() <= SNIPPET_INLINE_LIMIT {
         // Few snippets — show each inline for quick access
         for snippet in snippets {
             let action = format!("win.run-snippet-direct('{}')", snippet.id);
             section.append(Some(&snippet.name), Some(&action));
         }
-    } else {
-        // No snippets or too many — show picker
-        section.append(
-            Some(&crate::i18n::i18n("Execute Snippet…")),
-            Some("win.execute-snippet"),
-        );
     }
+    // The picker is always offered, after the inline entries when there are
+    // any: its menu entry is where the key of `win.execute-snippet` shows, and
+    // with a few snippets it used to be missing (issue #537).
+    section.append(
+        Some(&crate::i18n::i18n("Execute Snippet…")),
+        Some("win.execute-snippet"),
+    );
 }
 
 /// Hands `text` (the right-clicked terminal's selection) to the main window's
@@ -647,7 +839,39 @@ const FONT_SCALE_MAX: f64 = 4.0;
 /// Step for each zoom increment/decrement
 const FONT_SCALE_STEP: f64 = 0.1;
 
-/// Sets up font zoom via Ctrl+Scroll, Ctrl+Plus/Minus, and Ctrl+0 to reset.
+/// What a terminal zoom key does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZoomShortcut {
+    In,
+    Out,
+    Reset,
+}
+
+/// Whether `state` holds the zoom modifier: `Ctrl` everywhere, and on macOS
+/// also `⌘`, the platform's own zoom key (GDK reports Command as `META_MASK`).
+fn zoom_modifier(state: gdk::ModifierType) -> bool {
+    state.contains(gdk::ModifierType::CONTROL_MASK)
+        || (cfg!(target_os = "macos") && state.contains(gdk::ModifierType::META_MASK))
+}
+
+/// Which zoom shortcut, if any, the key named `key` with `state` is:
+/// `+` (or `=`) zooms in, `-` zooms out, and `0` or `*` resets, from either
+/// the main keys or the keypad. `*` is the reset key of other connection
+/// managers such as Ásbrú.
+fn zoom_shortcut(key: &str, state: gdk::ModifierType) -> Option<ZoomShortcut> {
+    if !zoom_modifier(state) {
+        return None;
+    }
+    match key {
+        "plus" | "equal" | "KP_Add" => Some(ZoomShortcut::In),
+        "minus" | "KP_Subtract" => Some(ZoomShortcut::Out),
+        "0" | "KP_0" | "asterisk" | "KP_Multiply" => Some(ZoomShortcut::Reset),
+        _ => None,
+    }
+}
+
+/// Sets up font zoom via Ctrl+Scroll, Ctrl+Plus/Minus, and Ctrl+0 or Ctrl+* to
+/// reset; on macOS ⌘ works in place of Ctrl.
 ///
 /// Uses VTE's built-in `set_font_scale()` which scales the configured font
 /// without changing the underlying `FontDescription`. This means the zoom
@@ -664,7 +888,7 @@ fn setup_font_zoom(terminal: &Terminal) {
             .map(|k| k.modifier_state())
             .unwrap_or_else(gdk::ModifierType::empty);
 
-        if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+        if !zoom_modifier(state) {
             return glib::Propagation::Proceed;
         }
 
@@ -679,32 +903,24 @@ fn setup_font_zoom(terminal: &Terminal) {
     });
     terminal.add_controller(scroll_controller);
 
-    // Ctrl+Plus / Ctrl+Minus / Ctrl+0 keyboard zoom
+    // Ctrl+Plus / Ctrl+Minus / Ctrl+0 (or Ctrl+*) keyboard zoom
     let key_controller = gtk4::EventControllerKey::new();
     let term_key = terminal.clone();
     key_controller.connect_key_pressed(move |_, key, _, state| {
         // In keyboard passthrough the zoom chords belong to the session.
-        if !state.contains(gdk::ModifierType::CONTROL_MASK) || crate::app::passthrough_active() {
+        if crate::app::passthrough_active() {
             return glib::Propagation::Proceed;
         }
-
-        match key.name().as_deref() {
-            Some("plus" | "equal" | "KP_Add") => {
-                let s = (term_key.font_scale() + FONT_SCALE_STEP).min(FONT_SCALE_MAX);
-                term_key.set_font_scale(s);
-                glib::Propagation::Stop
-            }
-            Some("minus" | "KP_Subtract") => {
-                let s = (term_key.font_scale() - FONT_SCALE_STEP).max(FONT_SCALE_MIN);
-                term_key.set_font_scale(s);
-                glib::Propagation::Stop
-            }
-            Some("0" | "KP_0") => {
-                term_key.set_font_scale(1.0);
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        }
+        let Some(shortcut) = key.name().and_then(|name| zoom_shortcut(&name, state)) else {
+            return glib::Propagation::Proceed;
+        };
+        let scale = match shortcut {
+            ZoomShortcut::In => (term_key.font_scale() + FONT_SCALE_STEP).min(FONT_SCALE_MAX),
+            ZoomShortcut::Out => (term_key.font_scale() - FONT_SCALE_STEP).max(FONT_SCALE_MIN),
+            ZoomShortcut::Reset => 1.0,
+        };
+        term_key.set_font_scale(scale);
+        glib::Propagation::Stop
     });
     terminal.add_controller(key_controller);
 }
@@ -952,5 +1168,166 @@ mod vte_reconnect_item_tests {
         item.set_offered(false);
         assert!(items(&item).is_empty());
         assert!(!item.action.is_enabled());
+    }
+}
+
+#[cfg(test)]
+mod clipboard_shortcut_tests {
+    use super::{ClipboardShortcut, clipboard_shortcut, insert_clipboard_shortcut};
+    use gtk4::gdk::{Key, ModifierType as M};
+
+    #[test]
+    fn shift_insert_pastes_and_ctrl_insert_is_left_to_vte() {
+        // VTE copies to the clipboard on Ctrl+Insert itself.
+        assert_eq!(
+            insert_clipboard_shortcut(Key::Insert, M::CONTROL_MASK),
+            None
+        );
+        assert_eq!(
+            insert_clipboard_shortcut(Key::Insert, M::SHIFT_MASK),
+            Some(ClipboardShortcut::Paste)
+        );
+        // Lock keys do not get in the way.
+        assert_eq!(
+            insert_clipboard_shortcut(Key::Insert, M::SHIFT_MASK | M::LOCK_MASK),
+            Some(ClipboardShortcut::Paste)
+        );
+        // Shift+Numpad0 with NumLock keeps typing 0.
+        assert_eq!(
+            insert_clipboard_shortcut(Key::KP_Insert, M::SHIFT_MASK),
+            None
+        );
+        assert_eq!(
+            insert_clipboard_shortcut(Key::KP_Insert, M::CONTROL_MASK),
+            None
+        );
+        // Plain Insert and other combinations go to the remote program.
+        assert_eq!(insert_clipboard_shortcut(Key::Insert, M::empty()), None);
+        assert_eq!(
+            insert_clipboard_shortcut(Key::Insert, M::CONTROL_MASK | M::SHIFT_MASK),
+            None
+        );
+        assert_eq!(insert_clipboard_shortcut(Key::Insert, M::ALT_MASK), None);
+        assert_eq!(insert_clipboard_shortcut(Key::Delete, M::SHIFT_MASK), None);
+    }
+
+    #[test]
+    fn ctrl_shift_copies_and_pastes_everywhere() {
+        let ctrl_shift = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert_eq!(
+            clipboard_shortcut('c', ctrl_shift),
+            Some(ClipboardShortcut::Copy)
+        );
+        assert_eq!(
+            clipboard_shortcut('v', ctrl_shift),
+            Some(ClipboardShortcut::Paste)
+        );
+        assert_eq!(clipboard_shortcut('a', ctrl_shift), None);
+    }
+
+    #[test]
+    fn plain_ctrl_goes_to_the_remote_program() {
+        for key in ['a', 'c', 'v'] {
+            assert_eq!(clipboard_shortcut(key, M::CONTROL_MASK), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn command_keys_only_on_macos() {
+        let expected = |shortcut| cfg!(target_os = "macos").then_some(shortcut);
+        assert_eq!(
+            clipboard_shortcut('c', M::META_MASK),
+            expected(ClipboardShortcut::Copy)
+        );
+        assert_eq!(
+            clipboard_shortcut('v', M::META_MASK),
+            expected(ClipboardShortcut::Paste)
+        );
+        assert_eq!(
+            clipboard_shortcut('a', M::META_MASK),
+            expected(ClipboardShortcut::SelectAll)
+        );
+        // ⌘⌥C and ⌃⌘C are not the copy shortcut.
+        assert_eq!(clipboard_shortcut('c', M::META_MASK | M::ALT_MASK), None);
+        assert_eq!(
+            clipboard_shortcut('c', M::META_MASK | M::CONTROL_MASK),
+            None
+        );
+        assert_eq!(clipboard_shortcut('x', M::META_MASK), None);
+    }
+}
+
+#[cfg(test)]
+mod zoom_shortcut_tests {
+    use super::{ZoomShortcut, zoom_shortcut};
+    use gtk4::gdk::ModifierType as M;
+
+    #[test]
+    fn ctrl_zooms_everywhere() {
+        for key in ["plus", "equal", "KP_Add"] {
+            assert_eq!(
+                zoom_shortcut(key, M::CONTROL_MASK),
+                Some(ZoomShortcut::In),
+                "{key}"
+            );
+        }
+        for key in ["minus", "KP_Subtract"] {
+            assert_eq!(
+                zoom_shortcut(key, M::CONTROL_MASK),
+                Some(ZoomShortcut::Out),
+                "{key}"
+            );
+        }
+        for key in ["0", "KP_0", "asterisk", "KP_Multiply"] {
+            assert_eq!(
+                zoom_shortcut(key, M::CONTROL_MASK),
+                Some(ZoomShortcut::Reset),
+                "{key}"
+            );
+        }
+        // `+` and `*` take Shift on most layouts.
+        let ctrl_shift = M::CONTROL_MASK | M::SHIFT_MASK;
+        assert_eq!(zoom_shortcut("plus", ctrl_shift), Some(ZoomShortcut::In));
+        assert_eq!(
+            zoom_shortcut("asterisk", ctrl_shift),
+            Some(ZoomShortcut::Reset)
+        );
+    }
+
+    #[test]
+    fn no_modifier_and_other_keys_do_nothing() {
+        assert_eq!(zoom_shortcut("0", M::empty()), None);
+        assert_eq!(zoom_shortcut("asterisk", M::SHIFT_MASK), None);
+        assert_eq!(zoom_shortcut("1", M::CONTROL_MASK), None);
+    }
+
+    #[test]
+    fn command_zooms_only_on_macos() {
+        let expected = |shortcut| cfg!(target_os = "macos").then_some(shortcut);
+        assert_eq!(
+            zoom_shortcut("plus", M::META_MASK),
+            expected(ZoomShortcut::In)
+        );
+        assert_eq!(
+            zoom_shortcut("minus", M::META_MASK),
+            expected(ZoomShortcut::Out)
+        );
+        assert_eq!(
+            zoom_shortcut("0", M::META_MASK),
+            expected(ZoomShortcut::Reset)
+        );
+    }
+}
+
+#[cfg(test)]
+mod html_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_as_html_offers_html_and_plain_text() {
+        let provider = html_clipboard_content("<pre>x</pre>", "x");
+        let formats = provider.formats();
+        assert!(formats.contain_mime_type("text/html"));
+        assert!(formats.contain_mime_type("text/plain;charset=utf-8"));
     }
 }

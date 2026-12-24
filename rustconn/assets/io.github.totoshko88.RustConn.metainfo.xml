@@ -4,25 +4,27 @@
   <name>RustConn</name>
   <summary>Manage remote connections</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>GPL-3.0-or-later</project_license>
+  <project_license>GPL-3.0-or-later AND CC-BY-4.0</project_license>
   <developer id="io.github.totoshko88">
     <name>Anton Isaiev</name>
   </developer>
   <update_contact>totoshko88@gmail.com</update_contact>
   <description>
     <p>
-      RustConn is a modern connection manager for Linux. Manage SSH, RDP, VNC,
+      RustConn is a modern connection manager for Linux. Manage SSH, SFTP, RDP, VNC,
       SPICE, MOSH, Telnet, Serial, WinRM, Web, Kubernetes, and Zero Trust connections
-      from a single application. Terminals, RDP and VNC sessions and web pages open
-      inside the window; SPICE sessions open in an external viewer (remote-viewer). Some
-      features use other command-line tools, such as a cloud provider's CLI for
-      Zero Trust connections or a password manager's client.
+      from a single application. Terminals, RDP and VNC sessions open inside the
+      window. Web pages open there too in packages built with the embedded browser,
+      and in your web browser otherwise. SPICE sessions open in an external viewer
+      (remote-viewer). Some features use other command-line tools, such as a cloud
+      provider's CLI for Zero Trust connections or a password manager's client.
     </p>
     <p>
       Organize connections into groups and tags, split terminals side by side, automate
-      tasks with expect scripts and command snippets, and synchronize configurations
-      across devices via Cloud Sync. Import from Remmina, Asbru-CM, MobaXterm,
-      Royal TS, SSH config, Ansible inventory, CSV, RDP files, or libvirt.
+      tasks with expect rules, session scripts and command snippets, and synchronize
+      configurations across devices via Cloud Sync. Import from Remmina, Asbru-CM,
+      MobaXterm, PuTTY, mRemoteNG, Remote Desktop Manager, Royal TS, SSH config,
+      Ansible inventory, CSV, RDP and Virt-Viewer files, or libvirt.
     </p>
     <ul>
       <li>SSH, MOSH, Telnet, Serial, and Kubernetes terminals with scrollbar and font zoom</li>
@@ -30,10 +32,10 @@
       <li>Zero Trust tunnels: AWS SSM, GCP IAP, Azure Bastion, Cloudflare, Teleport, Tailscale, and more</li>
       <li>Cloud Sync via shared directories (Google Drive, Syncthing, Nextcloud, Dropbox)</li>
       <li>Tab Overview, Tab Pinning, Split View, and cluster commands for managing many sessions</li>
-      <li>Credential storage via KeePassXC, GNOME Keyring, Bitwarden, 1Password, Passbolt, or Pass</li>
-      <li>SFTP file browser with split-panel navigation and remote host monitoring</li>
-      <li>Embedded web browser connections, with an optional SOCKS5 proxy or SSH tunnel</li>
-      <li>WinRM sessions, and Run Local Script to run a script from your computer on a remote host</li>
+      <li>Credential storage via KeePassXC, the system keyring (GNOME Keyring, KDE Wallet), Bitwarden, 1Password, Proton Pass, Passbolt, Pass, or an encrypted file</li>
+      <li>SFTP in your file manager or in Midnight Commander, and remote host monitoring</li>
+      <li>Web connections, with an optional SOCKS5 proxy or SSH tunnel</li>
+      <li>WinRM sessions, and Run Local Script to run a script from your computer on several SSH and WinRM hosts</li>
       <li>Session recording, text highlighting, Wake-on-LAN, and custom terminal themes</li>
     </ul>
   </description>
@@ -50,7 +52,6 @@
     <category>RemoteAccess</category>
   </categories>
   <icon type="stock">io.github.totoshko88.RustConn</icon>
-  <icon type="remote" width="256" height="256">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/icons/hicolor/256x256/apps/io.github.totoshko88.RustConn.png</icon>
   <branding>
     <color type="primary" scheme_preference="light">#dc8add</color>
     <color type="primary" scheme_preference="dark">#613583</color>
@@ -59,40 +60,40 @@
     <!-- Light style -->
     <screenshot type="default">
       <caption>RDP, WinRM and a local shell side by side in split view</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/split_view_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/split_view_light.png</image>
     </screenshot>
     <screenshot>
       <caption>Welcome page with features, shortcuts and import formats</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/welcome_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/welcome_light.png</image>
     </screenshot>
     <screenshot>
       <caption>Tab Overview of twenty open sessions</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/tab_overview_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/tab_overview_light.png</image>
     </screenshot>
     <screenshot>
       <caption>Connection Wizard listing every supported protocol</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/connection_wizard_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/connection_wizard_light.png</image>
     </screenshot>
     <screenshot>
       <caption>Connection editor with network mode and fallback jump hosts</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/connection_editor_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/connection_editor_light.png</image>
     </screenshot>
     <screenshot>
       <caption>Sidebar search filtered by protocol</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/filters_light.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/filters_light.png</image>
     </screenshot>
     <!-- Dark style -->
     <screenshot environment="gnome:dark">
       <caption>Split view in the dark style</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/split_view_dark.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/split_view_dark.png</image>
     </screenshot>
     <screenshot environment="gnome:dark">
       <caption>Tab Overview in the dark style</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/tab_overview_dark.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/tab_overview_dark.png</image>
     </screenshot>
     <screenshot environment="gnome:dark">
       <caption>Interface preferences in the dark style</caption>
-      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/main/rustconn/assets/screenshots/settings_dark.png</image>
+      <image type="source" width="3488" height="2440">https://raw.githubusercontent.com/totoshko88/RustConn/v0.29.3/rustconn/assets/screenshots/settings_dark.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/totoshko88/RustConn</url>
@@ -116,6 +117,341 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.29.3" date="2026-12-24">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.29.3</url>
+      <description>
+        <p>Version 0.29.3 - a Quick Connect header button, a sidebar that fits its names, and fixes for narrow windows:</p>
+        <ul>
+          <li>An optional Quick Connect button in the header bar.</li>
+          <li>An optional Search Connections button in the header bar finds saved and recent connections without showing the sidebar.</li>
+          <li>A Fit to Content button sets the sidebar width to the connection names; a double click on the sidebar edge does the same.</li>
+          <li>Disconnect is also in the Session page of the connection menu.</li>
+          <li>Embedded RDP fills a narrow split pane without black bars.</li>
+          <li>Embedded VNC and RDP no longer leave a mouse button held on the server.</li>
+          <li>A failed Settings save shows a dialog with Retry instead of a toast.</li>
+          <li>Settings and most dialogs fit a 360 px window.</li>
+          <li>The connection context menu is shorter, with Duplicate, Tools and Session pages.</li>
+          <li>Removed: Compact automatically on small windows; compact is the Compact interface setting only.</li>
+          <li>The RDP and VNC status screens follow High Contrast.</li>
+          <li>Dependencies: thiserror 2.0.24, uuid 1.30.0, zune-core 0.5.6, zune-jpeg 0.5.19, the IronRDP family (connector 0.14, session 0.15, rdpdr 0.10, egfx 0.6 and the rest) and tray-icon 0.29; lzma-rust2 stays at 0.26.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.29.2" date="2026-12-23">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.29.2</url>
+      <description>
+        <p>Version 0.29.2 - tabs in the header bar in compact mode and a fix for embedded RDP mouse clicks:</p>
+        <ul>
+          <li>The tabs move into the header bar in compact mode, so the session gets the height of a second row.</li>
+          <li>A pin keeps the header bar and tabs shown in fullscreen.</li>
+          <li>Embedded RDP mouse clicks no longer stop working after the Back mouse button.</li>
+          <li>On macOS the New Connection dialog keeps its columns level and the tabs stay visible under the menu bar in fullscreen.</li>
+          <li>A narrow window keeps Settings and the split buttons in the header bar.</li>
+          <li>An empty split pane fits a small pane.</li>
+          <li>Dependencies: rtoolbox 0.0.7, rustix 1.1.7, zip 9.10.1, zstd 0.14.6, zstd-safe 8.5.0, zstd-sys 2.2.1.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.29.1" date="2026-12-22">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.29.1</url>
+      <description>
+        <p>Version 0.29.1 - a group choice in the New Connection wizard, a confirmation dialog for a changed SSH host key, and fixes from a code audit:</p>
+        <ul>
+          <li>The New Connection wizard has a Group row, starting on the group selected in the sidebar.</li>
+          <li>A changed SSH host key on a Proxmox VE folder refresh shows a Host Key Changed dialog with the new key's fingerprint; the old entry is replaced only after confirmation.</li>
+          <li>A Proxmox VE folder says when a host key changed instead of reporting it as not known yet.</li>
+          <li>rustconn-cli import no longer replaces a stored password of a same-named connection.</li>
+          <li>rustconn-cli run-command and run-script --on accept only an exact connection.</li>
+          <li>Renames, moves and emptying the Trash keep passwords that another connection still uses.</li>
+          <li>A Proxmox VE VM keeps its vm_user across a stop and start.</li>
+          <li>KeePass on a macOS set to another language finds missing entries.</li>
+          <li>Unlock dialogs, the vault entry chooser, the key button icons and labels follow the GNOME guidelines.</li>
+          <li>Dependencies: cipher 0.5.3, fearless_simd 1.4.0, quick-xml 0.43.0.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.29.0" date="2026-12-21">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.29.0</url>
+      <description>
+        <p>Version 0.29.0 - Proxmox VE dynamic folders, multiple credential backends, vault entry linking, and vault state visibility:</p>
+        <ul>
+          <li>Dynamic folders can list a Proxmox VE cluster: nodes, VMs and containers appear as connections and stay up to date after a refresh.</li>
+          <li>A connection or group can keep its passwords in a second Bitwarden account, a KeePass database, or any other configured backend.</li>
+          <li>A connection can read its password from an existing entry in the vault instead of a RustConn-managed copy.</li>
+          <li>New Connection from Vault Entry opens the editor with the name, host and protocol filled from a chosen vault entry.</li>
+          <li>The sidebar key button shows the vault state with an icon and colour; a locked vault can be unlocked from a connection dialog.</li>
+          <li>Keep Shell Open runs a Custom Command in a local shell that stays open after the command finishes.</li>
+          <li>New Connection has a search field and an updated layout with Cloud and Infrastructure columns.</li>
+          <li>18 new built-in Custom Command templates: AWS SSO Login, gcloud Login, Azure Login, Docker Compose, PostgreSQL, MySQL, Redis, MongoDB, and more.</li>
+          <li>Password moves across backends refuse an occupied destination before writing and preserve a shared source.</li>
+          <li>Dependencies: tokio 1.55.0, ordered-stream 0.2.1.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.28.3" date="2026-12-20">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.28.3</url>
+      <description>
+        <p>Version 0.28.3 - Copy as HTML, a saved-password hint in the connection editor, and command-line improvements for scripts and wrappers:</p>
+        <ul>
+          <li>The terminal menu has Copy as HTML, which keeps the colours and styles of the selection (requested by yodatak).</li>
+          <li>The connection editor says whether a password is saved in the system keyring (contributed by giuliolibrando).</li>
+          <li>A monitoring host name that starts with a dash is no longer read as an ssh option (contributed by giuliolibrando).</li>
+          <li>rustconn-cli run-script --format json reports each host's exit code, output and timeout.</li>
+          <li>rustconn-cli run-command runs one command on one SSH connection.</li>
+          <li>rustconn-cli --detailed-exit-codes tells not found, refused and failed apart.</li>
+          <li>The JSON of rustconn-cli list and show is documented as a stable schema.</li>
+          <li>Dependencies: zbus 6.8.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.28.2" date="2026-12-20">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.28.2</url>
+      <description>
+        <p>Version 0.28.2 - folder or host in tab titles, sudo-rs password prompts, connection variables in host and user fields, and SSH tunnel fixes:</p>
+        <ul>
+          <li>Tab titles can show the parent folder, the folder path or the host with the connection name (requested by mahescho).</li>
+          <li>The password is injected at sudo-rs and sudo-rs su prompts, translated ones included.</li>
+          <li>New Connection keeps its protocol groups in a 4x1 or 2x2 grid (contributed by giuliolibrando).</li>
+          <li>A connection's own variables work in its host, username and other fields (contributed by giuliolibrando).</li>
+          <li>A host or user name that starts with a dash is refused instead of read as an option.</li>
+          <li>Command finished in the Activity Monitor works, with shell lines to copy to the server.</li>
+          <li>SSH tunnels through a slow jump host are given 30 seconds instead of 10.</li>
+          <li>Execute Snippet defaults to Ctrl+Shift+Z instead of Ctrl+Alt+E.</li>
+          <li>A VNC tab that is not visible wakes up less often.</li>
+          <li>Patch dependency updates, among them openssl 0.10.83 and notify 9.0.1.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.28.1" date="2026-12-18">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.28.1</url>
+      <description>
+        <p>Version 0.28.1 - Ásbrú-CM password import, Ctrl+D to close ended tabs, Welcome page and Settings polish, and VNC and SSH tunnel fixes:</p>
+        <ul>
+          <li>Ásbrú-CM import brings the saved passwords along into the secret backend (contributed by giuliolibrando).</li>
+          <li>Settings shows which app Open SFTP starts in a new SFTP Client row (contributed by giuliolibrando).</li>
+          <li>rustconn-cli list --group and test --group take --recursive to cover sub-groups too.</li>
+          <li>rustconn-cli import stores the passwords an imported file carries, as the GUI import does.</li>
+          <li>Ctrl+D closes the tab of an ended or failed session, while a running session still gets the key (reported by KFERMercer).</li>
+          <li>The Flatpak ships picocom 2024-07, and all Flatpak manifests now match.</li>
+          <li>The Flatpak bundles FreeRDP 3.35.0.</li>
+          <li>The sidebar reloads faster when there are no Smart Folders.</li>
+          <li>Terminal zoom works with Cmd on macOS, and Ctrl+* resets the zoom (contributed by giuliolibrando).</li>
+          <li>The sidebar notes badge is a document icon instead of a pencil (reported by giuliolibrando).</li>
+          <li>Shift+Insert pastes the clipboard in the terminal with the safe-paste confirmation (contributed by giuliolibrando).</li>
+          <li>rustconn-cli checks the --icon value like the GUI's Icon field.</li>
+          <li>The strings new in this release are translated in every language.</li>
+          <li>The terminal font is picked from the installed monospaced fonts (contributed by giuliolibrando).</li>
+          <li>Quitting RustConn no longer starts an RDP reconnect.</li>
+          <li>A failed VNC or RDP tab gets the offline mark, and an ended tab out of sight is highlighted.</li>
+          <li>Escape closes the Execute Snippet picker.</li>
+          <li>Connections imported from Ásbrú-CM no longer all show the notes badge (contributed by giuliolibrando).</li>
+          <li>The Welcome page buttons no longer stack on top of the lists on Ubuntu 24.04 (contributed by giuliolibrando).</li>
+          <li>The Welcome page Keyboard Shortcuts list shows the keys (contributed by giuliolibrando).</li>
+          <li>The connection editor has no duplicate close button, and the Network Mode choice fits (contributed by giuliolibrando).</li>
+          <li>VNC repaints the whole screen after a resize, so UltraVNC no longer stays blank (contributed by asgitcode-tech).</li>
+          <li>Open SFTP on Linux starts the system's default SFTP app or a known client (contributed by giuliolibrando).</li>
+          <li>Testing a connection through a jump host works for RDP, HTTP and WinRM targets.</li>
+          <li>A jump host whose host key is not accepted yet is reported as such.</li>
+          <li>rustconn-cli tables end with a newline.</li>
+          <li>The Global Jump Host setting looks like the other choices in Settings (contributed by giuliolibrando).</li>
+          <li>The Welcome page columns no longer light up under the pointer (contributed by giuliolibrando).</li>
+          <li>The New Connection cards line up, and the page fits narrow windows (contributed by giuliolibrando).</li>
+          <li>The embedded RDP and VNC clients no longer look like an error in Core Clients (contributed by giuliolibrando).</li>
+          <li>A Web connection tunnelled through a password SSH host works on its first open.</li>
+          <li>VNC through an SSH tunnel no longer trips TigerVNC's "Too many security failures".</li>
+          <li>A VNC session through an SSH tunnel no longer logs an unencrypted-connection warning.</li>
+          <li>New blowfish dependency for the Ásbrú-CM password import.</li>
+          <li>Patch and minor dependency updates, among them zbus 6.7.0, zip 9.10.0 and lzma-rust2 0.26.1.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.28.0" date="2026-12-17">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.28.0</url>
+      <description>
+        <p>Version 0.28.0 - an icon picker, new startup flags, a separate configuration directory for the app, and credential fixes:</p>
+        <ul>
+          <li>The Icon fields have a picker for icons and emoji (contributed by giuliolibrando).</li>
+          <li>The icon picker has a Font Awesome page with brand logos of operating systems, clouds and vendors (contributed by giuliolibrando).</li>
+          <li>rustconn --quick-connect, --minimized and --config-dir DIR start the app in a chosen way; RUSTCONN_CONFIG_DIR does the same for the configuration directory, and now also for the GUI when it is set for the whole session.</li>
+          <li>A configuration directory of its own does not separate the stored passwords: the credential stores and the keyring stay shared with the default one.</li>
+          <li>A Max Files field in the connection editor keeps only the newest log files of a connection.</li>
+          <li>The Select Tab list of an empty split pane has a search field when many tabs are open.</li>
+          <li>Execute Snippet has a shortcut (Ctrl+Alt+E), the terminal menu always lists it and shows its keys, and the connection editor reopens on the tab you left it on.</li>
+          <li>The connection editor opens faster, and the scroll wheel no longer changes number fields such as a port (contributed by giuliolibrando).</li>
+          <li>The connection editor finds imported passwords, the portable file stays unlocked once its passphrase is entered (at connect time, or in Settings with Don't save), and SSH config import keeps the jump host and saves hosts without an IdentityFile (contributed by giuliolibrando).</li>
+          <li>Unlocking Bitwarden in Settings updates the Status row, and the CLI reference explains BW_SESSION for rustconn-cli.</li>
+          <li>Scrolling is smoother with the Cairo renderer (findings by giuliolibrando).</li>
+          <li>TFTP on port 69 works on macOS right after the administrator prompt.</li>
+          <li>A Bitwarden read no longer waits 30 seconds for a bw that has finished (contributed by giuliolibrando).</li>
+          <li>Closing a session, a VNC session or a connection with no host no longer logs spurious errors or starts a useless reconnect probe.</li>
+          <li>Renaming or moving a group no longer overwrites a different password stored in the keyring, keeps a password another connection still uses, and no longer logs errors for connections without one.</li>
+          <li>The TFTP administrator helper is checked along its whole path, and the SPICE settings the external viewer ignores are greyed out.</li>
+          <li>The strings new in this release are translated in every language.</li>
+          <li>Internal cleanups, benchmarks and patch dependency updates.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.11" date="2026-12-15">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.11</url>
+      <description>
+        <p>Version 0.27.11 - GNOME Remote Login in the embedded RDP client, macOS fixes, and updated dependencies:</p>
+        <ul>
+          <li>The embedded RDP client follows GNOME Remote Desktop's Remote Login redirections instead of reconnecting endlessly (contributed by iliqiliev).</li>
+          <li>macOS: Cmd+C, Cmd+V and Cmd+A work in terminal sessions, the interface language is applied, and Open SFTP no longer starts VLC (contributed by giuliolibrando).</li>
+          <li>The embedded RDP client signs in to accounts in the Protected Users group.</li>
+          <li>Sidebar context menus show each item's keyboard shortcut.</li>
+          <li>The connection editor no longer shows the Domain row for SSH and monitoring tooltips stay open (contributed by giuliolibrando), and a failed VNC connection no longer shows as connecting.</li>
+          <li>rustconn-cli dynamic-folder no longer panics and saves its changes.</li>
+          <li>Updated IronRDP libraries; the rsa security advisory RUSTSEC-2023-0071 is fixed.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.10" date="2026-12-15">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.10</url>
+      <description>
+        <p>Version 0.27.10 - TFTP on port 69 without starting RustConn as root, a Local Shell launcher action, and sudo and VNC fixes:</p>
+        <ul>
+          <li>Choosing TFTP port 69 now offers an administrator prompt that opens only the port; files are still served with your own permissions (contributed by shafiev).</li>
+          <li>The launcher's right-click menu has a Local Shell action.</li>
+          <li>Saved passwords are typed into sudo, su and doas prompts again.</li>
+          <li>The embedded VNC viewer no longer requests the whole screen many times a second after connecting.</li>
+          <li>Documentation corrections, internal cleanups, patch dependency updates and a new smoke test for several command-line subcommands.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.9" date="2026-12-14">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.9</url>
+      <description>
+        <p>Version 0.27.9 - wheel paging for full-screen programs, SFTP addresses with special characters, and a VNC repaint fix:</p>
+        <ul>
+          <li>A new switch, Wheel sends PageUp/PageDown, scrolls full-screen programs such as agent interfaces with the wheel (off by default).</li>
+          <li>Opening a connection's files works with a user name or folder containing characters such as @, #, ? or %.</li>
+          <li>A VNC session shows its desktop right after a desktop-size change.</li>
+          <li>Dependency updates: fast_float 9.0.0 in the Flatpak, and patch updates in Cargo.lock.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.8" date="2026-12-12">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.8</url>
+      <description>
+        <p>Version 0.27.8 - evil-winrm from the Components dialog, cluster sessions in scripts, and Finder file opening on macOS:</p>
+        <ul>
+          <li>Components can install evil-winrm into a private gem home on native Linux (Ruby and build tools required).</li>
+          <li>Scripts can start a session inside a named cluster with start: connection cluster=name.</li>
+          <li>On macOS, .rdp and .vv files opened from Finder start in RustConn.</li>
+          <li>Dependency updates: tokio, rustls, aws-lc-rs and the IronRDP crates.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.7" date="2026-12-10">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.7</url>
+      <description>
+        <p>Version 0.27.7 - a switch that keeps the mouse with the terminal, and two fixes:</p>
+        <ul>
+          <li>New setting "Apps cannot capture the mouse" (off by default) keeps drag selection, right-click and scrolling in the terminal when a program asks for the mouse.</li>
+          <li>Expect rules no longer fire again while an agent interface redraws.</li>
+          <li>A tunnel through an SSH jump host now uses the jump host's key.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.6" date="2026-12-10">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.6</url>
+      <description>
+        <p>Version 0.27.6 - a crash fix for the dead-keys switch:</p>
+        <ul>
+          <li>Closing Settings after turning "Compose dead keys in RustConn" on or off no longer crashes RustConn.</li>
+          <li>A dependency of the embedded RDP client is updated for a security advisory.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.5" date="2026-12-09">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.5</url>
+      <description>
+        <p>Version 0.27.5 - connection details from the tab bar, a calmer Connect All:</p>
+        <ul>
+          <li>A Connection Details button on the tab bar shows the connection's host, port, username and other fields, each with a copy button.</li>
+          <li>Connect All on a group no longer opens a password-manager dialog for every connection, and asks once when the password manager cannot be read.</li>
+          <li>The window no longer freezes while a jump host tunnel for an RDP, VNC or SPICE connection comes up.</li>
+          <li>Settings that could not be saved, for example right after restoring a backup, are now reported.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.4" date="2026-12-09">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.4</url>
+      <description>
+        <p>Version 0.27.4 - failure tabs and Expect rules after a reconnect:</p>
+        <ul>
+          <li>A connection that fails to start opens a tab that shows where it was going, why it failed, and a Retry button, so the reasons stay readable after Connect All on a group.</li>
+          <li>Expect rules fire again in a session that reconnected with its scrollback kept, and after clear, past the scrollback limit or in a background tab.</li>
+          <li>An Expect rule re-armed by a reconnect no longer answers the prompt the previous session left on screen.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.3" date="2026-12-08">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.3</url>
+      <description>
+        <p>Version 0.27.3 - connects that do not freeze on a vault, fewer route questions, dead keys on KDE:</p>
+        <ul>
+          <li>A connect reads only the secret variables it uses, in the background, so the window no longer freezes while KeePass or another vault answers.</li>
+          <li>Changing a jump host in RustConn's own editors no longer asks "Routing changed" for every connection it affects.</li>
+          <li>A new Terminal setting lets RustConn compose dead keys and Compose sequences itself, for KDE Plasma, where they did nothing in terminals.</li>
+          <li>A View Only pane of a split tab is marked with an eye even when pane names are hidden.</li>
+          <li>Building from source works again on systems with AWS-LC installed, such as Arch Linux with the aws-lc package.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.2" date="2026-12-07">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.2</url>
+      <description>
+        <p>Version 0.27.2 - safer tab closing, connection state on tabs, VNC desktop sizing:</p>
+        <ul>
+          <li>Closing a connected tab, detached window or session group window asks first; a setting turns the question off.</li>
+          <li>A "Connecting to …" card covers RDP, VNC, Web and terminal sessions until they have something to show.</li>
+          <li>A tab shows a spinner while it connects and a red mark when it is disconnected.</li>
+          <li>An Actual Size button on the RDP and VNC toolbar shows the remote screen at 1:1 with scrollbars.</li>
+          <li>VNC connections choose how the remote desktop is sized, and an embedded VNC session now resizes a TigerVNC or Xvnc desktop to the viewer.</li>
+          <li>A session tab's menu copies its connection's host, port, user name, password and properties, and Ctrl+Alt+C copies the active tab's address.</li>
+          <li>A manual zoom in the embedded Web viewer is kept in a narrow panel.</li>
+          <li>Expect rules work again after a session is reconnected in place.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.1" date="2026-12-06">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.1</url>
+      <description>
+        <p>Version 0.27.1 - fixes for xrdp, Mosh, Telnet, Midnight Commander and the session toolbars:</p>
+        <ul>
+          <li>Send Ctrl+Alt+Del stays off until the embedded RDP or VNC session is connected, and the session toolbar relays out when the window turns compact.</li>
+          <li>Leaving View Only restores each RDP/VNC input action to the state it had, and a screen reader announces the session bar's status text.</li>
+          <li>The Web toolbar's menu button matches the RDP and VNC one, and its revealed toolbar no longer blocks clicks beside its buttons.</li>
+          <li>An xrdp session opened in the external RDP client no longer drops right after sign-in.</li>
+          <li>An SFTP connection opened in Midnight Commander shows connected only once mc's panels are up.</li>
+          <li>A stored password is typed at a Mosh connection's password prompt.</li>
+          <li>A telnet session the server closes is no longer reconnected every minute.</li>
+          <li>Remote monitoring stops at once on a host it cannot read, such as Windows.</li>
+          <li>Automation rules match on colored prompts.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.27.0" date="2026-12-06">
+      <url>https://github.com/totoshko88/RustConn/releases/tag/v0.27.0</url>
+      <description>
+        <p>Version 0.27.0 - console links, command line, managed installs on Linux:</p>
+        <ul>
+          <li>telnet://, vnc:// and rdp:// links, such as the consoles EVE-NG hands out, open Quick Connect with the host, port and user name filled in.</li>
+          <li>rustconn --shell, --connect and opening an .rdp or .vv file work, also while RustConn is running, and an .rdp file opened again reuses the connection it saved.</li>
+          <li>On native Linux the Components dialog installs Teleport, Boundary, Hoop.dev, Bitwarden CLI, Proton Pass CLI, kubectl and TigerVNC, and marks the downloads that are not checked against a hash.</li>
+          <li>Quitting, logging out or ending RustConn saves the sessions for the next start and stops the Bitwarden CLI it started.</li>
+          <li>rustconn-cli no longer undoes changes saved in the window while a command runs, and its import keeps groups whose name is already taken.</li>
+          <li>The View Only eye and clicks beside the session toolbars work in every embedded RDP and VNC session (contributed by @asgitcode-tech).</li>
+          <li>Backspace at a password prompt erases a whole non-ASCII character, and searching a large list is about five times faster.</li>
+          <li>rustconn-cli gains add --print-id, group delete --cascade and test --group.</li>
+          <li>The RDP and VNC session toolbars are one icon bar that no longer covers the remote window's controls.</li>
+          <li>Debug Logging moved to Settings, and Batch Edit and Move to Group are in-window dialogs.</li>
+          <li>Dependencies updated, and VTE 0.84.3 in the Flatpak.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.26.9" date="2026-12-01">
       <url>https://github.com/totoshko88/RustConn/releases/tag/v0.26.9</url>
       <description>

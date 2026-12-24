@@ -253,6 +253,67 @@ impl TerminalNotebook {
     // Terminal Tab Creation
     // ========================================================================
 
+    /// Arms `automation`'s Expect rules on `terminal` for `session_id`.
+    ///
+    /// The one place an `AutomationSession` is built, shared by the initial
+    /// attach in [`Self::create_terminal_tab_with_settings`] and the in-place
+    /// reconnect in [`Self::reattach_automation`], so the two cannot drift.
+    /// `variables` must be the full set from
+    /// `window::protocols::automation_variables`: rules whose response uses a
+    /// variable missing from it are dropped as undefined. `kept_history_rule`
+    /// is the reconnect rule below the scrollback a reconnect kept, if any.
+    fn arm_automation(
+        &self,
+        session_id: Uuid,
+        terminal: &Terminal,
+        automation: Option<&AutomationConfig>,
+        variables: &[rustconn_core::Variable],
+        kept_history_rule: Option<String>,
+    ) {
+        let Some(cfg) = automation.filter(|cfg| !cfg.expect_rules.is_empty()) else {
+            return;
+        };
+
+        // Build a VariableManager for substituting ${VAR} in Expect responses
+        let mut var_manager = rustconn_core::variables::VariableManager::new();
+        for var in variables {
+            var_manager.set_global(var.clone());
+        }
+
+        let rules = prepare_rules_from_config(&cfg.expect_rules, &var_manager);
+        if !rules.is_empty() {
+            let session = AutomationSession::new(terminal.clone(), rules, kept_history_rule);
+            self.automation_sessions
+                .borrow_mut()
+                .insert(session_id, session);
+        }
+    }
+
+    /// Re-arms the Expect rules of a session after an in-place reconnect.
+    ///
+    /// `prepare_for_reconnect` drops the old `AutomationSession`; the reconnect
+    /// path calls this immediately before it spawns the new process. A previous
+    /// session for the id is replaced, which cancels its timer. When the
+    /// reconnect kept the scrollback, the rules match only below its reconnect
+    /// rule (see `kept_history_rules`).
+    pub(crate) fn reattach_automation(
+        &self,
+        session_id: Uuid,
+        automation: &AutomationConfig,
+        variables: &[rustconn_core::Variable],
+    ) {
+        if let Some(terminal) = self.get_terminal(session_id) {
+            let kept_history_rule = self.kept_history_rules.borrow().get(&session_id).cloned();
+            self.arm_automation(
+                session_id,
+                &terminal,
+                Some(automation),
+                variables,
+                kept_history_rule,
+            );
+        }
+    }
+
     /// Creates a new terminal tab with specific settings
     ///
     /// When `theme_override` is `Some`, the per-connection colors are applied
@@ -296,28 +357,8 @@ impl TerminalNotebook {
             )))),
         );
 
-        // Build a VariableManager for substituting ${VAR} in Expect responses
-        let var_manager = {
-            let mut mgr = rustconn_core::variables::VariableManager::new();
-            for var in global_variables {
-                mgr.set_global(var.clone());
-            }
-            mgr
-        };
-
-        // Setup automation if configured
-        if let Some(cfg) = automation
-            && !cfg.expect_rules.is_empty()
-        {
-            let rules = prepare_rules_from_config(&cfg.expect_rules, &var_manager);
-
-            if !rules.is_empty() {
-                let session = AutomationSession::new(terminal.clone(), rules);
-                self.automation_sessions
-                    .borrow_mut()
-                    .insert(session_id, session);
-            }
-        }
+        // A new tab has no history above its first connection.
+        self.arm_automation(session_id, &terminal, automation, global_variables, None);
 
         // Apply user settings
         config::configure_terminal_with_settings(&terminal, settings);
@@ -325,6 +366,12 @@ impl TerminalNotebook {
         // Ctrl+click URL opening — installed once at widget creation; moving the
         // terminal between a tab, a split pane and a detached window keeps it.
         super::link_open::setup_link_opening(&terminal);
+
+        // A terminal that takes the focus before it is realized keeps an
+        // unfocused input method in VTE: no dead keys, IBus or Fcitx on
+        // Wayland. Installed once here, it follows the widget like the link
+        // handler above.
+        super::im_focus::keep_input_method_focused(&terminal);
 
         // Apply per-connection theme override (if present) on top of the global theme
         if let Some(override_colors) = theme_override {
@@ -362,6 +409,11 @@ impl TerminalNotebook {
         container.set_hexpand(true);
         container.set_vexpand(true);
         container.append(&terminal_overlay);
+
+        // A connection tab starts under a "Connecting to …" card, which the
+        // client's first output takes down. Its output observer is registered
+        // here, once: a reconnect only re-arms the card.
+        self.add_connecting_card(session_id, protocol, title, &terminal, &terminal_overlay);
 
         // Right-click context menu actions installed on the terminal widget
         // so they follow it when reparented between TabView and split view.
@@ -431,9 +483,15 @@ impl TerminalNotebook {
 
         // Store session data
         self.sessions.borrow_mut().insert(session_id, page.clone());
+        // The tab shows a spinner while its attempt runs (issue #512). Wired
+        // here, after the page is registered, so the card's current state is
+        // applied at once.
+        if let Some(card) = self.connecting_cards.borrow().get(&session_id) {
+            card.connect_armed_changed(self.tab_loading_setter(session_id));
+        }
         let terminal_for_focus = terminal.clone();
 
-        // OSC 133 shell integration: give the session a mark registry and feed it
+        // Shell integration: give the session a mark registry and feed it
         // from the remote shell's command-end events. A no-op on a build below the
         // `vte-0-78` feature, and dormant on a host without `vte.sh` sourced.
         // (shell-integration-osc133 spec, task 5.)
@@ -493,6 +551,7 @@ impl TerminalNotebook {
                 id: session_id,
                 connection_id,
                 name: title.to_string(),
+                custom_label: false,
                 protocol: protocol.to_string(),
                 is_embedded: true,
                 host: None,
@@ -502,6 +561,7 @@ impl TerminalNotebook {
                 tab_color_index: None,
                 connected_at: chrono::Utc::now(),
                 reconnected_at: None,
+                title_host: None,
             },
         );
 
@@ -545,13 +605,13 @@ impl TerminalNotebook {
     // ========================================================================
 
     /// Creates a new VNC session tab
-    pub fn create_vnc_session_tab(&self, connection_id: Uuid, title: &str) -> Uuid {
+    pub fn create_vnc_session_tab(self: &Rc<Self>, connection_id: Uuid, title: &str) -> Uuid {
         self.create_vnc_session_tab_with_host(connection_id, title, "")
     }
 
     /// Creates a new VNC session tab with host information
     pub fn create_vnc_session_tab_with_host(
-        &self,
+        self: &Rc<Self>,
         connection_id: Uuid,
         title: &str,
         host: &str,
@@ -559,6 +619,19 @@ impl TerminalNotebook {
         let session_id = Uuid::new_v4();
 
         let vnc_widget = Rc::new(VncSessionWidget::new());
+        // Mirror the View Only toggle onto the tab (the eye on its indicator).
+        // Wired here, once at creation: every VNC start path — credential
+        // resolution, the sidebar Connect action, Quick Connect — goes through
+        // this method, so none of them carries its own copy of the wiring.
+        let notebook = Rc::downgrade(self);
+        vnc_widget.connect_view_only_changed(move |view_only| {
+            if let Some(notebook) = notebook.upgrade() {
+                notebook.set_view_only_marker(session_id, view_only);
+            }
+        });
+
+        // The first frame is the first sign of a connected session (issue #505).
+        vnc_widget.connect_frame_arrived(self.established_marker(session_id));
 
         // #197: suspend single-Ctrl accelerators while the viewer has focus.
         self.attach_focus_passthrough(vnc_widget.widget());
@@ -583,6 +656,7 @@ impl TerminalNotebook {
         page.set_tooltip(&Self::tab_tooltip(title, session_host.as_deref(), None));
 
         self.sessions.borrow_mut().insert(session_id, page.clone());
+        vnc_widget.connect_connecting_changed(self.tab_loading_setter(session_id));
         // Register the container so split (switch_tab_to_split) and unsplit /
         // close-pane (reparent_terminal_to_tab) can swap this tab's content.
         self.tab_containers
@@ -599,6 +673,7 @@ impl TerminalNotebook {
                 id: session_id,
                 connection_id,
                 name: title.to_string(),
+                custom_label: false,
                 protocol: "vnc".to_string(),
                 is_embedded: true,
                 host: session_host,
@@ -608,6 +683,7 @@ impl TerminalNotebook {
                 tab_color_index: None,
                 connected_at: chrono::Utc::now(),
                 reconnected_at: None,
+                title_host: None,
             },
         );
 
@@ -625,12 +701,26 @@ impl TerminalNotebook {
 
     /// Adds an embedded RDP tab with the EmbeddedRdpWidget
     pub fn add_embedded_rdp_tab(
-        &self,
+        self: &Rc<Self>,
         session_id: Uuid,
         connection_id: Uuid,
         title: &str,
         widget: Rc<EmbeddedRdpWidget>,
     ) {
+        // Mirror the View Only toggle onto the tab (the eye on its indicator).
+        // Wired here, once at creation, so both start paths that use this
+        // method — credential resolution and Quick Connect — behave the same
+        // without each carrying its own copy of the wiring.
+        let notebook = Rc::downgrade(self);
+        widget.connect_view_only_changed(move |view_only| {
+            if let Some(notebook) = notebook.upgrade() {
+                notebook.set_view_only_marker(session_id, view_only);
+            }
+        });
+        // A frame from the server is the first sign of a connected session
+        // (issue #505). Not the Connecting card's dismiss: that follows drawing,
+        // which a viewer in a background tab never does.
+        widget.connect_frame_arrived(self.established_marker(session_id));
         // #197: suspend single-Ctrl accelerators while the viewer has focus.
         self.attach_focus_passthrough(widget.widget());
         // #356: in passthrough, desktop shortcuts go to the remote desktop too.
@@ -658,6 +748,7 @@ impl TerminalNotebook {
         page.set_tooltip(title);
 
         self.sessions.borrow_mut().insert(session_id, page.clone());
+        widget.connect_connecting_changed(self.tab_loading_setter(session_id));
         // Register the container so split (switch_tab_to_split) and unsplit /
         // close-pane (reparent_terminal_to_tab) can swap this tab's content.
         self.tab_containers
@@ -674,6 +765,7 @@ impl TerminalNotebook {
                 id: session_id,
                 connection_id,
                 name: title.to_string(),
+                custom_label: false,
                 protocol: "rdp".to_string(),
                 is_embedded: true,
                 host: None,
@@ -683,6 +775,7 @@ impl TerminalNotebook {
                 tab_color_index: None,
                 connected_at: chrono::Utc::now(),
                 reconnected_at: None,
+                title_host: None,
             },
         );
 
@@ -705,6 +798,8 @@ impl TerminalNotebook {
         title: &str,
         widget: Rc<crate::embedded_web::EmbeddedWebWidget>,
     ) {
+        // A committed page is the first sign of a connected tab (issue #505).
+        widget.connect_committed(self.established_marker(session_id));
         // #197: suspend single-Ctrl accelerators while the viewer has focus.
         self.attach_focus_passthrough(widget.widget());
         // In passthrough, desktop shortcuts go to the page too.
@@ -730,6 +825,7 @@ impl TerminalNotebook {
         page.set_tooltip(title);
 
         self.sessions.borrow_mut().insert(session_id, page.clone());
+        widget.connect_connecting_changed(self.tab_loading_setter(session_id));
         self.tab_containers
             .borrow_mut()
             .insert(session_id, tab_container);
@@ -743,6 +839,7 @@ impl TerminalNotebook {
                 id: session_id,
                 connection_id,
                 name: title.to_string(),
+                custom_label: false,
                 protocol: "web".to_string(),
                 is_embedded: true,
                 host: None,
@@ -752,6 +849,7 @@ impl TerminalNotebook {
                 tab_color_index: None,
                 connected_at: chrono::Utc::now(),
                 reconnected_at: None,
+                title_host: None,
             },
         );
 
@@ -796,6 +894,7 @@ impl TerminalNotebook {
                 id: session_id,
                 connection_id,
                 name: title.to_string(),
+                custom_label: false,
                 protocol: protocol.to_string(),
                 is_embedded: false,
                 host: None,
@@ -805,6 +904,7 @@ impl TerminalNotebook {
                 tab_color_index: None,
                 connected_at: chrono::Utc::now(),
                 reconnected_at: None,
+                title_host: None,
             },
         );
 
@@ -936,14 +1036,10 @@ impl TerminalNotebook {
         // name, so a tab that came back from a split pane silently lost its group
         // label — visible only in the tooltip — while still being a member of the
         // group for every operation. Nothing else re-applies it on this path.
-        // The eye marker is rebuilt from the session's state, not the title text:
-        // a view-only tab that detaches and comes back keeps it.
+        // The View Only eye is not part of the title any more: the tab's
+        // indicator icon carries it (restored below), legible on every font
+        // setup. The grouped `[group] ` prefix stays.
         let title = tab_title(&title, group.as_deref());
-        let title = if self.is_view_only_session(session_id) {
-            with_title_marker(&title, VIEW_ONLY_TITLE_MARKER, true, &all_title_markers())
-        } else {
-            title
-        };
         page.set_title(&title);
         page.set_icon(Some(&crate::icon_render::tab_icon(
             &self.connection_icon_for(connection_id),
@@ -961,8 +1057,14 @@ impl TerminalNotebook {
         self.tab_containers
             .borrow_mut()
             .insert(session_id, tab_container);
+        // Named by the tab title format like the tab it replaces (issue #597),
+        // with the folder path in the tooltip.
+        Self::retitle_session(&self.tab_chrome(), session_id);
         // The session has a home again, so the park mark may go.
         self.clear_park_marks(session_id);
+        // A fresh page has an empty indicator: put back what the session's
+        // state holds (the split colour, the offline mark or the View Only eye).
+        self.refresh_tab_indicator(session_id);
         true
     }
 
