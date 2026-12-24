@@ -6,17 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
 ### Added
+
 - **Minimize button in fullscreen** - the header that slides in at the top edge carries **Minimize** next to **Leave Fullscreen**. The row that holds the tabs in fullscreen has no window controls of its own, and a header bar often has only Close, as on a stock GNOME desktop. A session in its own window gets the same header in fullscreen, where there was none to reveal, with the **Keep Header Bar Visible** pin, and a tabbed window shows both buttons in its header. macOS does not minimize a fullscreen window, so the button is left out there. (`rustconn/src/window/fullscreen_header.rs`, `rustconn/src/detached_window.rs`, `rustconn/src/session_group_window.rs`)
 - **Duplicate Tab in a detached window** - a session in its own window has **Duplicate Tab** in its menu, which opens another session of the same saved connection in a window of its own. (`rustconn/src/detached_window.rs`, `rustconn/src/window/detach_actions.rs`)
 
 ### Fixed
+
+- **RustConn no longer crashes after the only tab of a window is dragged out** - the tab bar's own gesture stayed open under the drag and ended on a later pointer move or click, on a tab that had already gone to its new window. (`rustconn/src/terminal/tab_transfer.rs`)
 - **Keyboard passthrough let application shortcuts back in** - each time a terminal or viewer gained or lost focus, some shortcuts (Ctrl+Shift+W among them) were registered again although passthrough was on. The zoom keys of a terminal and the zoom, reload and history keys of an embedded web page were never passed on, and in an embedded VNC session Tab and the arrow keys also moved focus in RustConn. (`rustconn/src/window/construct.rs`, `rustconn/src/terminal/config.rs`, `rustconn/src/embedded_web/navigation.rs`, `rustconn/src/embedded_vnc/ui.rs`)
 - **Keyboard passthrough works from a tabbed window** - Ctrl+Shift+Backspace did nothing there, and Ctrl+Tab and Alt+digit kept switching its tabs. (`rustconn/src/window/detach_actions.rs`)
 - **A banner no longer covers the tab bar in a narrow window** - with libadwaita older than 1.7, a banner whose text wrapped or whose button moved below it got the height of one line and drew over what was under it. (`rustconn/src/banner_layout.rs`, `rustconn/src/toast.rs`)
 - **Rename Tab and Save Output work in a tabbed window** - both were always greyed out in the right-click menu of its tabs, and choosing an Activity Monitor mode there had no effect. (`rustconn/src/terminal/tab_menu_hosted.rs`)
 
 ### Changed
+
 - **Keyboard passthrough captures everything but Ctrl+Shift+Backspace** - Ctrl+Q and F11 now reach the session too, and terminals and embedded web pages ask the desktop for Alt+Tab and Super as RDP and VNC sessions do. Ctrl+Shift+C and Ctrl+Shift+V still copy and paste in a terminal, which could only receive them as Ctrl+C and Ctrl+V. The old list can be restored with `passthrough_exceptions` in `config.toml`. **API change:** `rustconn_core::default_passthrough_exceptions` returns the toggle alone. (`rustconn-core/src/config/keybindings.rs`, `rustconn/src/terminal/`)
 - **The sidebar opens over the session in fullscreen** - it used to take its width from the session, which resized a remote desktop. It closes on a click beside it, on Escape and when a tab is selected, and leaving fullscreen puts it back as it was. (`rustconn/src/window/fullscreen_header.rs`)
 - **Duplicate Tab in a tabbed window opens the new tab in that window**, next to the one it was taken from, instead of in the main window. (`rustconn/src/window/detach_actions.rs`, `rustconn/src/terminal/tab_menu_hosted.rs`)

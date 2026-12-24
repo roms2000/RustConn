@@ -1504,15 +1504,6 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
     window.add_action(&fullscreen_action);
 
     install_passthrough_action(&window, handles);
-    // Greyed out for a local shell, which has no saved connection to reopen.
-    if let Some(duplicate) = forward_to_main_window(&window, handles, "duplicate-session") {
-        duplicate.set_enabled(handles.state.upgrade().is_some_and(|state| {
-            state
-                .borrow()
-                .get_connection(detached.connection_id())
-                .is_some()
-        }));
-    }
 
     // Ctrl+, and the menu's Settings… open Settings, which are application-wide
     // and whose dialog lives on the main window: raise the main window (it may
@@ -1526,6 +1517,15 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
         }
     });
     window.add_action(&settings_action);
+    // Greyed out for a local shell, which has no saved connection to reopen.
+    if let Some(duplicate) = forward_to_main_window(&window, handles, "duplicate-session") {
+        duplicate.set_enabled(handles.state.upgrade().is_some_and(|state| {
+            state
+                .borrow()
+                .get_connection(detached.connection_id())
+                .is_some()
+        }));
+    }
     // The theme picker repaints this window's session and no other.
     super::theme_actions::install_picker_actions(
         &window,
