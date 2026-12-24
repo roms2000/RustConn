@@ -17,7 +17,7 @@ mod edit_actions;
 mod edit_dialogs;
 mod edit_group;
 mod entry_dialogs;
-mod fullscreen_header;
+pub(crate) mod fullscreen_header;
 mod group_broadcast;
 mod groups;
 mod history_actions;

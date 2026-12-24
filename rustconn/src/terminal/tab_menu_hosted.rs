@@ -159,12 +159,12 @@ impl TerminalNotebook {
         if state.is_terminal {
             menu.append_submenu(Some(&i18n("Activity Monitor")), &Self::monitor_submenu());
         }
-        if let Some(connection_id) = &state.connection {
+        if let Some(session) = state.session.filter(|_| state.connection.is_some()) {
             let duplicate_section = gio::Menu::new();
             let duplicate = gio::MenuItem::new(Some(&i18n("Duplicate Tab")), None);
             duplicate.set_action_and_target_value(
-                Some("win.open-new-session-by-id"),
-                Some(&connection_id.to_string().to_variant()),
+                Some("win.duplicate-session"),
+                Some(&session.to_string().to_variant()),
             );
             duplicate_section.append_item(&duplicate);
             menu.append_section(None, &duplicate_section);
@@ -256,7 +256,7 @@ mod tests {
         for name in [
             "tab.rename-tab-label",
             "tab.set-monitor",
-            "win.open-new-session-by-id",
+            "win.duplicate-session",
             "tab.save-output",
             "win.pick-terminal-theme-for",
             "win.record-script-for",
@@ -289,7 +289,7 @@ mod tests {
             ..terminal()
         });
         assert!(has(&actions, "tab.rename-tab-label"));
-        assert!(has(&actions, "win.open-new-session-by-id"));
+        assert!(has(&actions, "win.duplicate-session"));
         for name in [
             "tab.save-output",
             "tab.set-monitor",
@@ -309,7 +309,7 @@ mod tests {
             ..terminal()
         });
         assert!(!has(&actions, "tab.rename-tab-label"));
-        assert!(!has(&actions, "win.open-new-session-by-id"));
+        assert!(!has(&actions, "win.duplicate-session"));
         assert!(has(&actions, "tab.save-output"));
     }
     /// While a recording or a share runs, the menu offers Stop, not a second start.
@@ -334,6 +334,7 @@ mod tests {
         TerminalNotebook::populate_hosted_tab_menu(&menu, &state);
         let targets = collect_targets(menu.as_ref());
         for action in [
+            "win.duplicate-session",
             "win.pick-terminal-theme-for",
             "win.record-script-for",
             "win.share-session-for",

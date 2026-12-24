@@ -429,6 +429,11 @@ impl EmbeddedVncWidget {
                         pressed: true,
                     });
                 }
+                // In keyboard passthrough the key is the remote desktop's alone:
+                // Tab and the arrows must not move widget focus here as well.
+                if crate::app::passthrough_active() {
+                    return gdk::glib::Propagation::Stop;
+                }
             }
 
             gdk::glib::Propagation::Proceed

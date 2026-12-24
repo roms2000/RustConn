@@ -293,6 +293,10 @@ msgstr "Relace odpojena"
 msgid "Press F11 to leave fullscreen"
 msgstr "Stisknutím F11 ukončíte celou obrazovku"
 
+#: rustconn/src/detached_window.rs:175
+msgid "Move the pointer to the top edge to leave fullscreen"
+msgstr "Celou obrazovku ukončíte přesunutím ukazatele k hornímu okraji"
+
 #: rustconn/src/detached_window.rs:477 rustconn/src/session_group_window.rs:516
 msgid "Move to Main Window"
 msgstr "Přesunout do hlavního okna"
@@ -15029,6 +15033,10 @@ msgstr "Úspěšně exportováno {} připojení. {} přeskočeno."
 #: rustconn/src/window/fullscreen_header.rs:105
 msgid "Leave Fullscreen"
 msgstr "Ukončit celou obrazovku"
+
+#: rustconn/src/window/fullscreen_header.rs:107
+msgid "Minimize"
+msgstr "Minimalizovat"
 
 #: rustconn/src/window/group_broadcast.rs:261
 msgid "Broadcast to all these tabs?"

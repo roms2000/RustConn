@@ -488,8 +488,9 @@ impl MainWindow {
         // Focus-based accelerator suspend (#197): when the VTE gains focus,
         // suspend the single-Ctrl accelerators that collide with readline
         // chords; restore them from settings when focus leaves. Honors the
-        // `terminal_passthrough_ctrl` setting live (off → leave accels as-is,
-        // composing with the global passthrough). A weak `app` ref avoids a
+        // `terminal_passthrough_ctrl` setting live (off → leave accels as-is).
+        // In global passthrough the accelerators are already gone, and both
+        // branches would register some of them again. A weak `app` ref avoids a
         // reference cycle (the application owns the window).
         {
             let state_for_focus = state.clone();
@@ -505,7 +506,7 @@ impl MainWindow {
                 let passthrough = with_state(&state_for_focus, |s| {
                     s.settings().ui.terminal_passthrough_ctrl
                 });
-                if !passthrough {
+                if !passthrough || crate::app::passthrough_active() {
                     return;
                 }
                 let Some(app) = app_weak.upgrade() else {
@@ -793,7 +794,7 @@ impl MainWindow {
         // The header goes in through the fullscreen chrome, which hides it — and
         // the tab bar it adopts in fullscreen — as one block (issue #354). It
         // must stay the first top bar, above the banners.
-        let fullscreen_chrome = fullscreen_header::Chrome::new(&header_bar);
+        let fullscreen_chrome = fullscreen_header::Chrome::new(&header_bar, &window);
         toolbar_view.add_top_bar(fullscreen_chrome.widget());
 
         // Persistent banner for config files startup could not read, or found
@@ -974,7 +975,7 @@ impl MainWindow {
 
         // Fullscreen hides the header bar, the tab bar and the sidebar — the
         // banners stay — and brings the bars back on a top-edge hover, F10 or a tab
-        // switch (issue #354).
+        // switch (issue #354). The sidebar then opens over the session.
         fullscreen_header::install(
             &window,
             &toolbar_view,

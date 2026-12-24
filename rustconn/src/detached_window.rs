@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::i18n::{i18n, i18n_f, with_accel};
 use crate::session_group_window::SessionGroupWindow;
 use crate::terminal::{DetachMonitor, DetachPresentation};
+use crate::window::fullscreen_header;
 
 /// Default window width, matching a comfortable 80-column terminal plus chrome.
 const DEFAULT_WIDTH: i32 = 900;
@@ -70,17 +71,6 @@ fn display_name<'a>(connection: &'a str, protocol: &'a str) -> &'a str {
     } else {
         connection
     }
-}
-
-/// Decides whether the header bar should be shown for a given full-screen state.
-///
-/// Pure so it can be unit-tested headlessly; the actual visibility change needs
-/// a display. Full screen hides the header bar entirely rather than going
-/// through `ToolbarView::set_reveal_top_bars(false)`, because that call would
-/// also hide the disconnect banner, which must stay visible even in full
-/// screen (issue #236).
-const fn header_visible(fullscreen: bool) -> bool {
-    !fullscreen
 }
 
 /// A top-level window hosting exactly one detached session.
@@ -145,7 +135,7 @@ impl DetachedSessionWindow {
         let window_title =
             adw::WindowTitle::new(display_name(params.title, params.protocol), params.protocol);
         let attach_button = build_attach_button();
-        let menu_button = build_menu_button();
+        let menu_button = build_menu_button(params.session_id);
 
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&window_title));
@@ -157,52 +147,36 @@ impl DetachedSessionWindow {
         let disconnect_banner = crate::toast::plain_banner(&i18n("Session disconnected"));
         disconnect_banner.set_revealed(false);
 
+        // Fullscreen hides the header bar as in the main window: a top-edge hover
+        // or F10 brings it back over the session. The banner below it stays, so
+        // a dropped connection is never missed (issue #236).
         let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.add_top_bar(&header);
+        let chrome = fullscreen_header::Chrome::new(&header, &window);
+        toolbar_view.add_top_bar(chrome.widget());
         toolbar_view.add_top_bar(&disconnect_banner);
         toolbar_view.set_content(Some(content));
-
-        // Mirrors the main window's fullscreen chrome (`window/fullscreen_header.rs`):
-        // react to the `fullscreened` property, not to the toggle action, so F11,
-        // a window-manager fullscreen and `present_fullscreen_on` all hide and
-        // restore the header bar identically. Applied once up front in case the
-        // window is presented already fullscreen.
-        //
-        // ponytail: this is the minimal faithful piece (hide/restore only, no
-        // top-edge hover reveal) rather than a shared helper — the main window's
-        // `State` is hard-wired to its notebook, tab bar and split view. Upgrade
-        // path: generalise `fullscreen_header::State` over an optional
-        // notebook/split view if a detached window ever needs hover reveal too.
-        header.set_visible(header_visible(window.is_fullscreen()));
-        {
-            let header = header.downgrade();
-            let session_id = params.session_id;
-            window.connect_fullscreened_notify(move |win| {
-                if let Some(header) = header.upgrade() {
-                    let fullscreen = win.is_fullscreen();
-                    tracing::debug!(session = %session_id, fullscreen, "detached window fullscreen changed");
-                    header.set_visible(header_visible(fullscreen));
-                }
-            });
-        }
+        fullscreen_header::install_detached(&window, &toolbar_view, chrome, &menu_button);
 
         let toast_overlay = adw::ToastOverlay::new();
         toast_overlay.set_child(Some(&toolbar_view));
         window.set_content(Some(&toast_overlay));
 
-        // The header is hidden in fullscreen and there is no hover reveal, so
-        // say how to get out. A toast, not a banner: it is a hint, not a state.
-        // ponytail: names F11 as shipped; a rebinding is not followed, upgrade
-        // with the shared hover-reveal helper mentioned above.
+        // The header is hidden in fullscreen, so say how to get out. A toast, not
+        // a banner: it is a hint, not a state. In keyboard passthrough F11 goes
+        // to the session, which leaves the header's button.
+        // ponytail: names F11 as shipped; a rebinding is not followed.
         {
             let toast_overlay = toast_overlay.downgrade();
             window.connect_fullscreened_notify(move |win| {
                 if win.is_fullscreen()
                     && let Some(overlay) = toast_overlay.upgrade()
                 {
-                    overlay.add_toast(crate::toast::plain_toast(&i18n(
-                        "Press F11 to leave fullscreen",
-                    )));
+                    let hint = if crate::app::passthrough_active() {
+                        i18n("Move the pointer to the top edge to leave fullscreen")
+                    } else {
+                        i18n("Press F11 to leave fullscreen")
+                    };
+                    overlay.add_toast(crate::toast::plain_toast(&hint));
                 }
             });
         }
@@ -483,11 +457,19 @@ fn build_attach_button() -> Button {
 /// Builds the primary menu button, so F10 opens a menu here as it does in the
 /// main window.
 ///
-/// The menu holds the application-wide entries of the main menu: Settings
-/// (`win.settings`, which this window forwards to the main window), Keyboard
-/// Shortcuts, Help and About. Labels, tooltip and accessible name are the main
-/// menu's own strings.
-fn build_menu_button() -> MenuButton {
+/// The menu holds **Duplicate Tab** for the window's session, which has no tab
+/// here to right-click, and the application-wide entries of the main menu:
+/// Settings (`win.settings`, which this window forwards to the main window),
+/// Keyboard Shortcuts, Help and About. Labels, tooltip and accessible name are
+/// the main window's own strings.
+fn build_menu_button(session_id: Uuid) -> MenuButton {
+    let session_section = gio::Menu::new();
+    let duplicate = gio::MenuItem::new(Some(&i18n("Duplicate Tab")), None);
+    duplicate.set_action_and_target_value(
+        Some("win.duplicate-session"),
+        Some(&session_id.to_string().to_variant()),
+    );
+    session_section.append_item(&duplicate);
     let settings_section = gio::Menu::new();
     settings_section.append(Some(&i18n("Settings")), Some("win.settings"));
     let app_section = gio::Menu::new();
@@ -496,6 +478,7 @@ fn build_menu_button() -> MenuButton {
     app_section.append(Some(&i18n("Debug Logging")), Some("app.debug-log"));
     app_section.append(Some(&i18n("About RustConn")), Some("app.about"));
     let menu = gio::Menu::new();
+    menu.append_section(None, &session_section);
     menu.append_section(None, &settings_section);
     menu.append_section(None, &app_section);
 
@@ -755,7 +738,7 @@ impl DetachedWindowRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{detached_window_title, header_visible};
+    use super::detached_window_title;
 
     #[test]
     fn window_title_names_the_connection_and_the_application() {
@@ -769,15 +752,5 @@ mod tests {
     fn window_title_falls_back_to_the_protocol_without_a_connection_name() {
         assert_eq!(detached_window_title("", "SSH"), "SSH — RustConn");
         assert_eq!(detached_window_title("   ", "VNC"), "VNC — RustConn");
-    }
-
-    #[test]
-    fn header_is_visible_when_not_fullscreen() {
-        assert!(header_visible(false));
-    }
-
-    #[test]
-    fn header_is_hidden_when_fullscreen() {
-        assert!(!header_visible(true));
     }
 }

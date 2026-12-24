@@ -297,6 +297,11 @@ msgstr "Sitzung getrennt"
 msgid "Press F11 to leave fullscreen"
 msgstr "Drücken Sie F11, um das Vollbild zu verlassen"
 
+#: rustconn/src/detached_window.rs:175
+msgid "Move the pointer to the top edge to leave fullscreen"
+msgstr ""
+"Bewegen Sie den Zeiger an den oberen Rand, um das Vollbild zu verlassen"
+
 #: rustconn/src/detached_window.rs:477 rustconn/src/session_group_window.rs:516
 msgid "Move to Main Window"
 msgstr "In Hauptfenster verschieben"
@@ -15236,6 +15241,10 @@ msgstr "Erfolgreich {} Verbindung(en) exportiert. {} übersprungen."
 #: rustconn/src/window/fullscreen_header.rs:105
 msgid "Leave Fullscreen"
 msgstr "Vollbild verlassen"
+
+#: rustconn/src/window/fullscreen_header.rs:107
+msgid "Minimize"
+msgstr "Minimieren"
 
 #: rustconn/src/window/group_broadcast.rs:261
 msgid "Broadcast to all these tabs?"

@@ -825,6 +825,16 @@ fn wire_group_window(group: &Rc<SessionGroupWindow>, group_id: Uuid, handles: &D
             }
         }),
     );
+    install_passthrough_action(&window, handles);
+    // The tab view's own shortcuts (Ctrl+Tab, Alt+digit) are not accelerators.
+    let tab_view = group.tab_view().downgrade();
+    follow_passthrough(&window, handles, move |passthrough| {
+        if let Some(tab_view) = tab_view.upgrade() {
+            tab_view.set_shortcuts(crate::terminal::tab_view_shortcuts_for_passthrough(
+                passthrough,
+            ));
+        }
+    });
     // Settings are application-wide and their dialog lives on the main window.
     let main_window = handles.main_window.clone();
     add(
@@ -905,24 +915,76 @@ fn install_group_window_tab_menu(group: &Rc<SessionGroupWindow>, handles: &Detac
         handles.notebook.clone(),
         hosts,
     );
-    // **Duplicate Tab** opens another session of the tab's saved connection. The
-    // session start lives on the main window, so the request goes there, and
-    // that window is raised: the new tab appears in it, and it may be behind
-    // this one or hidden in the tray.
-    let duplicate = gio::SimpleAction::new("open-new-session-by-id", Some(glib::VariantTy::STRING));
+    let _ = forward_to_main_window(group.window(), handles, "duplicate-session");
+}
+
+/// Registers on a detached window an action that runs the main window's one of
+/// the same name, with the same target.
+///
+/// The main window is raised first: it may be behind this one or hidden in the
+/// tray, and it shows what the action asks.
+fn forward_to_main_window(
+    window: &adw::ApplicationWindow,
+    handles: &DetachHandles,
+    name: &str,
+) -> Option<gio::SimpleAction> {
+    let Some(action) = handles
+        .main_window
+        .upgrade()
+        .and_then(|main_window| main_window.lookup_action(name))
+    else {
+        tracing::error!(name, "main window has no such action to forward to");
+        return None;
+    };
+    let forward = gio::SimpleAction::new(name, action.parameter_type().as_deref());
     let main_window = handles.main_window.clone();
-    duplicate.connect_activate(move |_, target| {
+    forward.connect_activate(move |_, target| {
         if let Some(main_window) = main_window.upgrade() {
             main_window.present();
-            if let Err(error) =
-                WidgetExt::activate_action(&main_window, "win.open-new-session-by-id", target)
-            {
-                tracing::warn!(%error, "Duplicate Tab could not reach the main window");
-            }
+            action.activate(target);
         }
     });
-    group.window().add_action(&duplicate);
+    window.add_action(&forward);
+    Some(forward)
 }
+
+/// Puts a duplicated session where the one it was duplicated from is shown.
+///
+/// The session starts in the main window, as every session does, and moves once
+/// it exists: next to its source in a tabbed window, or into a window of its own
+/// when the source has one. A source in the main window needs nothing.
+fn duplicate_observer(
+    handles: &DetachHandles,
+    source: Uuid,
+) -> Option<super::types::SessionStartObserver> {
+    let registry = handles.registry.upgrade()?;
+    let group = registry.group_of(source).map(|group| Rc::downgrade(&group));
+    if group.is_none() && !registry.contains(source) {
+        return None;
+    }
+    let handles = handles.clone();
+    Some(super::types::SessionStartObserver::new(move |session_id| {
+        // On idle: the observer may run from inside the tab's own creation.
+        glib::idle_add_local_once(move || {
+            let Some(group) = group else {
+                let _ = detach_session(
+                    &handles,
+                    session_id,
+                    crate::terminal::DetachPresentation::default(),
+                );
+                return;
+            };
+            // The window may have been closed while the connection started.
+            if let Some(targets) = handles.upgrade()
+                && let Some(group) = group.upgrade().filter(|group| !group.is_closing())
+            {
+                let position = group.position_of(source).map_or(i32::MAX, |p| p + 1);
+                move_main_tab_to_group_window(&handles, &targets, session_id, &group, position);
+            }
+        });
+    }))
+}
+
 /// The theme picker's view of the notebook, the split layouts and the state.
 fn picker_source(handles: &DetachHandles) -> super::theme_actions::PickerSource {
     super::theme_actions::PickerSource {
@@ -1277,17 +1339,16 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
     }
     window.add_action(&fullscreen_action);
 
-    // Passthrough is application-wide (it drops accelerators from the whole
-    // application), so this forwards to the main window's stateful action
-    // instead of keeping a second copy of the state and the indicator.
-    let passthrough_action = gio::SimpleAction::new("toggle-passthrough", None);
-    let main_window = handles.main_window.clone();
-    passthrough_action.connect_activate(move |_, _| {
-        if let Some(main_window) = main_window.upgrade() {
-            let _ = WidgetExt::activate_action(&main_window, "win.toggle-passthrough", None);
-        }
-    });
-    window.add_action(&passthrough_action);
+    install_passthrough_action(&window, handles);
+    // Greyed out for a local shell, which has no saved connection to reopen.
+    if let Some(duplicate) = forward_to_main_window(&window, handles, "duplicate-session") {
+        duplicate.set_enabled(handles.state.upgrade().is_some_and(|state| {
+            state
+                .borrow()
+                .get_connection(detached.connection_id())
+                .is_some()
+        }));
+    }
 
     // Ctrl+, and the menu's Settings… open Settings, which are application-wide
     // and whose dialog lives on the main window: raise the main window (it may
@@ -1309,45 +1370,61 @@ fn install_detached_window_actions(detached: &DetachedSessionWindow, handles: &D
         move |session| session == session_id,
     );
 
-    follow_passthrough_for_primary_menu(detached, handles);
+    // F10 comes from the menu button's GTK-internal `primary` flag, not from the
+    // accelerator table, so `set_passthrough` cannot drop it.
+    let button = detached.menu_button().downgrade();
+    follow_passthrough(&window, handles, move |passthrough| {
+        if let Some(button) = button.upgrade() {
+            button.set_primary(!passthrough);
+        }
+    });
 }
 
-/// Keeps the detached window's F10 binding in step with keyboard passthrough.
+/// Lets a detached window turn keyboard passthrough on and off.
 ///
-/// F10 comes from the menu button's GTK-internal `primary` flag, not from the
-/// accelerator table, so `set_passthrough` cannot drop it. The main window
-/// clears its own button's flag in the `win.toggle-passthrough` handler; this
-/// window follows that action's state the same way, so F10 reaches the session
-/// (Midnight Commander, for one) while passthrough is on. The handler is
-/// removed when the window is destroyed.
-fn follow_passthrough_for_primary_menu(detached: &DetachedSessionWindow, handles: &DetachHandles) {
+/// Passthrough is application-wide (it drops accelerators from the whole
+/// application), so this forwards to the main window's stateful action instead
+/// of keeping a second copy of the state and the indicator.
+fn install_passthrough_action(window: &adw::ApplicationWindow, handles: &DetachHandles) {
+    let action = gio::SimpleAction::new("toggle-passthrough", None);
+    let main_window = handles.main_window.clone();
+    action.connect_activate(move |_, _| {
+        if let Some(main_window) = main_window.upgrade() {
+            let _ = WidgetExt::activate_action(&main_window, "win.toggle-passthrough", None);
+        }
+    });
+    window.add_action(&action);
+}
+
+/// Calls `apply` with the keyboard passthrough state, now and on every change.
+///
+/// For the bindings of a detached window that GTK or libadwaita keep outside the
+/// accelerator table, which the main window suspends for itself in the
+/// `win.toggle-passthrough` handler. The handler is removed when the window is
+/// destroyed.
+fn follow_passthrough(
+    window: &adw::ApplicationWindow,
+    handles: &DetachHandles,
+    apply: impl Fn(bool) + 'static,
+) {
     let Some(action) = handles
         .main_window
         .upgrade()
         .and_then(|main_window| main_window.lookup_action("toggle-passthrough"))
         .and_downcast::<gio::SimpleAction>()
     else {
-        tracing::warn!(
-            session = %detached.session_id(),
-            "detached window: no passthrough action to follow, F10 stays bound"
-        );
+        tracing::warn!("detached window: no passthrough action to follow");
         return;
     };
     let passthrough_on =
         |action: &gio::SimpleAction| action.state().and_then(|v| v.get::<bool>()) == Some(true);
 
-    let button = detached.menu_button();
-    button.set_primary(!passthrough_on(&action));
-    let button_weak = button.downgrade();
-    let state_watch = action.connect_state_notify(move |action| {
-        if let Some(button) = button_weak.upgrade() {
-            button.set_primary(!passthrough_on(action));
-        }
-    });
+    apply(passthrough_on(&action));
+    let state_watch = action.connect_state_notify(move |action| apply(passthrough_on(action)));
 
     let action_weak = action.downgrade();
     let state_watch = std::cell::RefCell::new(Some(state_watch));
-    detached.window().connect_destroy(move |_| {
+    window.connect_destroy(move |_| {
         if let Some(action) = action_weak.upgrade()
             && let Some(id) = state_watch.take()
         {
@@ -1411,6 +1488,48 @@ impl MainWindow {
                 tracing::error!(%error, "could not register win.detach-session-to-monitor");
             }
         }
+
+        // **Duplicate Tab** of a detached window: another session of the same
+        // saved connection, shown in the window of the one it is taken from.
+        let duplicate_action =
+            gio::SimpleAction::new("duplicate-session", Some(glib::VariantTy::STRING));
+        let handles_duplicate = handles.clone();
+        let sidebar = self.sidebar.clone();
+        let split_view = self.split_view.clone();
+        let monitoring = self.monitoring.clone();
+        let activity = self.activity_coordinator.clone();
+        duplicate_action.connect_activate(move |_, param| {
+            let (Some(notebook), Some(state), Some(source)) = (
+                handles_duplicate.notebook.upgrade(),
+                handles_duplicate.state.upgrade(),
+                param
+                    .and_then(glib::Variant::get::<String>)
+                    .as_deref()
+                    .and_then(session_id_from),
+            ) else {
+                return;
+            };
+            let Some(connection_id) = notebook
+                .get_session_info(source)
+                .map(|info| info.connection_id)
+                .filter(|id| state.borrow().get_connection(*id).is_some())
+            else {
+                tracing::warn!(session = %source, "duplicate: no saved connection behind the session");
+                return;
+            };
+            sidebar.update_connection_status(&connection_id.to_string(), "connecting");
+            Self::start_connection_with_credential_resolution_observed(
+                state,
+                notebook,
+                split_view.clone(),
+                sidebar.clone(),
+                monitoring.clone(),
+                connection_id,
+                Some(activity.clone()),
+                duplicate_observer(&handles_duplicate, source),
+            );
+        });
+        window.add_action(&duplicate_action);
 
         // Tabs dragged between windows, or out of every window. A tab may be
         // released anywhere on the main window to come back to it.

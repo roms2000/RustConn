@@ -297,6 +297,10 @@ msgstr "Sessie verbroken"
 msgid "Press F11 to leave fullscreen"
 msgstr "Druk op F11 om volledig scherm te verlaten"
 
+#: rustconn/src/detached_window.rs:175
+msgid "Move the pointer to the top edge to leave fullscreen"
+msgstr "Beweeg de aanwijzer naar de bovenrand om volledig scherm te verlaten"
+
 #: rustconn/src/detached_window.rs:477 rustconn/src/session_group_window.rs:516
 msgid "Move to Main Window"
 msgstr "Naar hoofdvenster verplaatsen"
@@ -15168,6 +15172,10 @@ msgstr "{} verbinding(en) succesvol geëxporteerd. {} overgeslagen."
 #: rustconn/src/window/fullscreen_header.rs:105
 msgid "Leave Fullscreen"
 msgstr "Volledig scherm verlaten"
+
+#: rustconn/src/window/fullscreen_header.rs:107
+msgid "Minimize"
+msgstr "Minimaliseren"
 
 #: rustconn/src/window/group_broadcast.rs:261
 msgid "Broadcast to all these tabs?"

@@ -297,6 +297,10 @@ msgstr "Sesión desconectada"
 msgid "Press F11 to leave fullscreen"
 msgstr "Pulsa F11 para salir de pantalla completa"
 
+#: rustconn/src/detached_window.rs:175
+msgid "Move the pointer to the top edge to leave fullscreen"
+msgstr "Mueve el puntero al borde superior para salir de pantalla completa"
+
 #: rustconn/src/detached_window.rs:477 rustconn/src/session_group_window.rs:516
 msgid "Move to Main Window"
 msgstr "Mover a la ventana principal"
@@ -15166,6 +15170,10 @@ msgstr "Se exportaron {} conexión(es) correctamente. {} omitidas."
 #: rustconn/src/window/fullscreen_header.rs:105
 msgid "Leave Fullscreen"
 msgstr "Salir de pantalla completa"
+
+#: rustconn/src/window/fullscreen_header.rs:107
+msgid "Minimize"
+msgstr "Minimizar"
 
 #: rustconn/src/window/group_broadcast.rs:261
 msgid "Broadcast to all these tabs?"

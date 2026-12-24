@@ -16,7 +16,14 @@ impl MainWindow {
         // Focus sidebar action
         let focus_sidebar_action = gio::SimpleAction::new("focus-sidebar", None);
         let sidebar_clone = sidebar.clone();
+        let split_view_weak = self.overlay_split_view.downgrade();
         focus_sidebar_action.connect_activate(move |_, _| {
+            // As for Ctrl+F: a hidden sidebar cannot show where the focus went.
+            if let Some(split_view) = split_view_weak.upgrade()
+                && !split_view.shows_sidebar()
+            {
+                split_view.set_show_sidebar(true);
+            }
             sidebar_clone.list_view().grab_focus();
         });
         window.add_action(&focus_sidebar_action);
@@ -184,8 +191,8 @@ impl MainWindow {
         window.add_action(&show_welcome_action);
 
         // Toggle keyboard passthrough mode (stateful)
-        // When enabled, all keybindings except quit/fullscreen/passthrough-toggle
-        // are disabled so keys pass through to VTE terminal or embedded viewer.
+        // When enabled, all keybindings except the toggle itself are disabled so
+        // keys pass through to VTE terminal or embedded viewer.
         let toggle_passthrough_action =
             gio::SimpleAction::new_stateful("toggle-passthrough", None, &false.to_variant());
         let window_weak = window.downgrade();

@@ -550,6 +550,7 @@ impl SessionGroupWindow {
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&adw::WindowTitle::new(title, "")));
         header.pack_start(&attach_button);
+        crate::window::fullscreen_header::add_window_buttons(&header, &window);
         header.pack_end(&broadcast_toggle);
         header.pack_end(&tile_toggle);
 
@@ -950,6 +951,15 @@ impl SessionGroupWindow {
             .borrow()
             .get(&session_id)
             .map(|member| member.content.clone())
+    }
+
+    /// The place of a session's tab among this window's tabs.
+    #[must_use]
+    pub fn position_of(&self, session_id: Uuid) -> Option<i32> {
+        self.members
+            .borrow()
+            .get(&session_id)
+            .map(|member| self.tab_view.page_position(&member.page))
     }
 
     /// Moves a session's tab to `position` (clamped to the view) and selects it.

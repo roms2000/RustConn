@@ -73,6 +73,7 @@ use child_env::{build_child_env, filter_program_is_runnable, reap_child, watch_c
 use notebook_output::grid_size;
 #[cfg(test)]
 use notebook_output::read_connection_output;
+pub(crate) use shortcuts::tab_view_shortcuts_for_passthrough;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
