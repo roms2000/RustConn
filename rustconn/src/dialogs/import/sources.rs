@@ -621,6 +621,7 @@ impl ImportDialog {
                                     snippets: native_export.snippets,
                                     smart_folders: native_export.smart_folders,
                                     warnings: Vec::new(),
+                                    ..Default::default()
                                 }
                                 .with_validation_warnings();
 
@@ -677,6 +678,7 @@ impl ImportDialog {
                                             snippets: Vec::new(),
                                             smart_folders: Vec::new(),
                                             warnings: vec![ImportWarning::CloudSyncImportMode],
+                                            ..Default::default()
                                         }
                                         .with_validation_warnings();
 
@@ -1660,11 +1662,7 @@ impl ImportDialog {
                         ));
 
                         let file_result = Self::import_file_by_extension(path);
-                        // Merge into combined result
-                        combined.connections.extend(file_result.connections);
-                        combined.groups.extend(file_result.groups);
-                        combined.skipped.extend(file_result.skipped);
-                        combined.errors.extend(file_result.errors);
+                        combined.merge(file_result);
                     }
 
                     *source_name_cell_clone.borrow_mut() = i18n("Multiple Files");
@@ -1767,6 +1765,7 @@ impl ImportDialog {
                             snippets: native_export.snippets,
                             smart_folders: native_export.smart_folders,
                             warnings,
+                            ..Default::default()
                         }
                         .with_validation_warnings()
                     }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
+use super::update::ImportUpdate;
 use crate::error::ImportError;
 use crate::models::{Connection, ConnectionGroup, Credentials, SmartFolder, Snippet};
 use crate::progress::ProgressReporter;
@@ -337,6 +338,9 @@ pub struct ImportResult {
     pub smart_folders: Vec<SmartFolder>,
     /// Warnings generated during import (non-fatal informational messages)
     pub warnings: Vec<ImportWarning>,
+    /// Connections that update a saved one instead of being added; empty until
+    /// [`Self::take_updates`]
+    pub updates: Vec<ImportUpdate>,
 }
 
 impl ImportResult {
@@ -382,16 +386,61 @@ impl ImportResult {
     /// A kept connection whose jump host was dropped is re-pointed at the
     /// existing connection, so a skipped bastion never leaves a dangling link.
     pub fn skip_existing(&mut self, existing: &HashMap<String, Uuid>) {
+        self.skip_saved(|c| existing.get(&c.name.to_lowercase()).copied());
+    }
+
+    /// Drops the connections for which `saved` names an already saved one, and
+    /// points every jump host reference to a dropped connection at that one.
+    pub fn skip_saved(&mut self, saved: impl Fn(&Connection) -> Option<Uuid>) {
         let remap: HashMap<Uuid, Uuid> = self
             .connections
             .iter()
-            .filter_map(|c| Some((c.id, *existing.get(&c.name.to_lowercase())?)))
+            .filter_map(|c| Some((c.id, saved(c)?)))
             .collect();
         self.connections.retain(|c| !remap.contains_key(&c.id));
+        self.remap_jump_hosts(&remap);
+    }
+
+    /// Gives a new id to each connection whose id `is_used` reports as taken.
+    ///
+    /// A native export carries the ids of the connections it was made from, so a
+    /// copy imported next to them would replace them. The jump host references and
+    /// the credentials of a renewed connection follow it.
+    pub fn renew_used_ids(&mut self, is_used: impl Fn(Uuid) -> bool) {
+        let mut remap = HashMap::new();
         for conn in &mut self.connections {
-            if let Some(new_id) = conn.jump_host_id().and_then(|id| remap.get(&id)) {
-                conn.set_jump_host_id(*new_id);
+            if is_used(conn.id) {
+                let fresh = Uuid::new_v4();
+                remap.insert(conn.id, fresh);
+                conn.id = fresh;
             }
+        }
+        self.remap_jump_hosts(&remap);
+        for (old, new) in remap {
+            if let Some(credentials) = self.credentials.remove(&old) {
+                self.credentials.insert(new, credentials);
+            }
+        }
+    }
+
+    /// Replaces the ids in every jump host reference by those `remap` gives.
+    pub(super) fn remap_jump_hosts(&mut self, remap: &HashMap<Uuid, Uuid>) {
+        let update = |id: &mut Uuid| {
+            if let Some(new_id) = remap.get(id) {
+                *id = *new_id;
+            }
+        };
+        let updated = self.updates.iter_mut().map(|u| &mut u.connection);
+        for conn in self.connections.iter_mut().chain(updated) {
+            if let Some(mut id) = conn.jump_host_id() {
+                update(&mut id);
+                conn.set_jump_host_id(id);
+            }
+            conn.fallback_jump_host_ids.iter_mut().for_each(update);
+        }
+        for group in &mut self.groups {
+            group.ssh_jump_host_id.iter_mut().for_each(update);
+            group.ssh_fallback_jump_host_ids.iter_mut().for_each(update);
         }
     }
 
@@ -456,8 +505,10 @@ impl ImportResult {
         self.skipped.extend(other.skipped);
         self.errors.extend(other.errors);
         self.credentials.extend(other.credentials);
+        self.snippets.extend(other.snippets);
         self.smart_folders.extend(other.smart_folders);
         self.warnings.extend(other.warnings);
+        self.updates.extend(other.updates);
     }
 }
 
@@ -837,6 +888,36 @@ pub trait ImportSource: Send + Sync {
 #[cfg(test)]
 mod skip_existing_tests {
     use super::*;
+
+    /// A native export imported where it was made: the copies must not take the
+    /// place of the saved connections, and must still reach each other.
+    #[test]
+    fn renew_used_ids_keeps_references_together() {
+        let bastion = Connection::new_ssh("bastion".into(), "b".into(), 22);
+        let mut target = Connection::new_ssh("target".into(), "t".into(), 22);
+        target.set_jump_host_id(bastion.id);
+        target.fallback_jump_host_ids = vec![bastion.id];
+        let fresh = Connection::new_ssh("fresh".into(), "f".into(), 22);
+        let mut group = ConnectionGroup::new("g".into());
+        group.ssh_jump_host_id = Some(bastion.id);
+        let used = [bastion.id, target.id];
+
+        let mut result = ImportResult::new();
+        result
+            .credentials
+            .insert(target.id, Credentials::with_username("u"));
+        result.connections = vec![bastion, target, fresh.clone()];
+        result.groups = vec![group];
+        result.renew_used_ids(|id| used.contains(&id));
+
+        let ids: Vec<Uuid> = result.connections.iter().map(|c| c.id).collect();
+        assert!(ids[..2].iter().all(|id| !used.contains(id)));
+        assert_eq!(ids[2], fresh.id);
+        assert_eq!(result.connections[1].jump_host_id(), Some(ids[0]));
+        assert_eq!(result.connections[1].fallback_jump_host_ids, [ids[0]]);
+        assert_eq!(result.groups[0].ssh_jump_host_id, Some(ids[0]));
+        assert!(result.credentials.contains_key(&ids[1]));
+    }
 
     #[test]
     fn skipped_bastion_relinks_kept_connection_to_the_existing_one() {
