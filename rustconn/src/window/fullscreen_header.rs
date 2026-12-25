@@ -42,8 +42,8 @@
 //! buttons, the counterparts of those on Remote Desktop Connection's connection
 //! bar. The merged row has no window controls in fullscreen, and a header bar
 //! has only those of the desktop's button layout, which on GNOME is Close alone,
-//! so Minimize is added wherever there is no native one; and leaving does not
-//! depend on knowing F11 or finding the menu entry.
+//! so Minimize is added wherever there is no native one; and leaving must not
+//! depend on F11, which keyboard passthrough sends to the session.
 //!
 //! The sidebar has a header bar of its own, which this revealer does not hold,
 //! so entering fullscreen hides the sidebar too and leaving it brings the

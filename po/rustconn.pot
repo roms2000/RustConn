@@ -15629,6 +15629,10 @@ msgstr ""
 msgid "Minimize"
 msgstr ""
 
+#: rustconn/src/detached_window.rs
+msgid "Move the pointer to the top edge to leave fullscreen"
+msgstr ""
+
 #: rustconn/src/window/fullscreen_header.rs:126
 #: rustconn/src/window/fullscreen_header.rs:128
 msgid "Leave Fullscreen"
