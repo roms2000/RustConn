@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Minimize button in fullscreen** - the header that slides in at the top edge carries **Minimize** next to **Leave Fullscreen**. The row that holds the tabs in fullscreen has no window controls of its own, and a header bar often has only Close, as on a stock GNOME desktop. A session in its own window gets the same header in fullscreen, where there was none to reveal, with the **Keep Header Bar Visible** pin, and a tabbed window shows both buttons in its header. macOS does not minimize a fullscreen window, so the button is left out there. (`rustconn/src/window/fullscreen_header.rs`, `rustconn/src/detached_window.rs`, `rustconn/src/session_group_window.rs`)
+
 ### Fixed
 
 - **Keyboard passthrough let application shortcuts back in** - each time a terminal or viewer gained or lost focus, some shortcuts (Ctrl+Shift+W among them) were registered again although passthrough was on. The zoom keys of a terminal and the zoom, reload and history keys of an embedded web page were never passed on, and in an embedded VNC session Tab and the arrow keys also moved focus in RustConn. (`rustconn/src/window/construct.rs`, `rustconn/src/terminal/config.rs`, `rustconn/src/embedded_web/navigation.rs`, `rustconn/src/embedded_vnc/ui.rs`)
