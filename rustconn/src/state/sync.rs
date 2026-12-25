@@ -3,7 +3,7 @@
 //! Extracted from `state.rs` as part of ARCH-5 decomposition.
 
 use rustconn_core::import::ImportResult;
-use rustconn_core::models::{Connection, ConnectionGroup};
+use rustconn_core::models::{Connection, ConnectionGroup, ProtocolConfig};
 use rustconn_core::sync::{
     FullMergeResult, FullSyncExport, LocalState, SyncEntityType, SyncManager, SyncReport, Tombstone,
 };
@@ -492,10 +492,14 @@ impl AppState {
             self.persist_tombstones();
         }
 
-        // Re-export only when this import actually changed something locally —
-        // otherwise two devices would ping-pong import↔export forever. Once the
-        // data and tombstone sets converge, the import is a no-op and we stop.
-        if (!report.is_empty() || tombstones_changed)
+        // Re-export only when the file lacks something we have, or this import
+        // changed something: otherwise two devices would ping-pong import↔export
+        // forever. Once the data and tombstone sets converge we stop.
+        let unpublished = rustconn_core::sync::has_unpublished_changes(
+            &self.build_simple_sync_local_state(),
+            &remote,
+        );
+        if (!report.is_empty() || tombstones_changed || unpublished)
             && let Err(e) = self.simple_sync_export()
         {
             tracing::warn!(error = %e, "Simple Sync re-export after import failed");
@@ -667,7 +671,7 @@ impl AppState {
                         }
                         match self
                             .connection_manager
-                            .update_connection(action.id, merged_conn)
+                            .update_connection_from_sync(action.id, merged_conn)
                         {
                             Ok(()) => report.updated += 1,
                             Err(e) => {
@@ -678,7 +682,10 @@ impl AppState {
                 }
                 SyncEntityType::Template => {
                     if let Some(t) = remote.templates.iter().find(|t| t.id == action.id) {
-                        match self.template_manager.update_template(action.id, t.clone()) {
+                        match self
+                            .template_manager
+                            .update_template_from_sync(action.id, t.clone())
+                        {
                             Ok(()) => report.updated += 1,
                             Err(e) => {
                                 tracing::warn!(id = %action.id, error = %e, "Simple Sync: update template failed");
@@ -688,7 +695,10 @@ impl AppState {
                 }
                 SyncEntityType::Snippet => {
                     if let Some(s) = remote.snippets.iter().find(|s| s.id == action.id) {
-                        match self.snippet_manager.update_snippet(action.id, s.clone()) {
+                        match self
+                            .snippet_manager
+                            .update_snippet_from_sync(action.id, s.clone())
+                        {
                             Ok(()) => report.updated += 1,
                             Err(e) => {
                                 tracing::warn!(id = %action.id, error = %e, "Simple Sync: update snippet failed");
@@ -1032,8 +1042,8 @@ impl AppState {
 }
 
 /// `remote` with this device's own copy of the fields a Simple Sync export
-/// strips (issue #411): the KeePass database path and the backend profile
-/// and vault entry choices. Without `local` the remote copy is used as is.
+/// strips (issue #411): the KeePass database path, the backend profile and
+/// vault entry choices, the port check and the web zoom. Without `local` the remote copy is used as is.
 fn merge_remote_connection(remote: &Connection, local: Option<&Connection>) -> Connection {
     let mut merged = remote.clone();
     if let Some(local) = local {
@@ -1044,6 +1054,12 @@ fn merge_remote_connection(remote: &Connection, local: Option<&Connection>) -> C
         merged.secret_backend_off = local.secret_backend_off;
         merged.vault_entry.clone_from(&local.vault_entry);
         merged.vault_entry_off = local.vault_entry_off;
+        merged.skip_port_check = local.skip_port_check;
+        if let (ProtocolConfig::Web(web), ProtocolConfig::Web(local_web)) =
+            (&mut merged.protocol_config, &local.protocol_config)
+        {
+            web.zoom_level = local_web.zoom_level;
+        }
     }
     merged
 }
@@ -1067,8 +1083,10 @@ mod tests {
             id: "item".into(),
             name: "Login".into(),
         });
+        local.skip_port_check = true;
         let mut remote = local.clone();
         remote.name = "database".into();
+        remote.skip_port_check = false;
         remote.secret_backend = None;
         remote.kdbx_path_override = None;
         remote.vault_entry = None;
@@ -1081,6 +1099,7 @@ mod tests {
         );
         assert_eq!(merged.kdbx_path_override, local.kdbx_path_override);
         assert_eq!(merged.vault_entry, local.vault_entry);
+        assert!(merged.skip_port_check);
         assert_eq!(
             rustconn_core::secret::resolve_secret_backend(&remote, &[]),
             None,
