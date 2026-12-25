@@ -982,9 +982,6 @@ impl MainWindow {
 
         window.set_content(Some(tab_overview));
 
-        // Fullscreen hides the header bar, the tab bar and the sidebar — the
-        // banners stay — and brings the bars back on a top-edge hover, F10 or a tab
-        // switch (issue #354).
         // Placed before the fullscreen chrome takes `fullscreen_chrome`: the
         // dock needs its rows (issue #606).
         if let Some(dock) = tab_dock::TabDock::new(
@@ -999,14 +996,6 @@ impl MainWindow {
         } else {
             tracing::warn!("Header bar has no button boxes; tabs stay in their own row");
         }
-        fullscreen_header::install(
-            &window,
-            &toolbar_view,
-            &overlay_split_view,
-            fullscreen_chrome,
-            &menu_button,
-            &terminal_notebook,
-        );
 
         // Adaptive layout breakpoints (#204).
         //
@@ -1057,7 +1046,7 @@ impl MainWindow {
         if let Some(title) = title_widget.as_ref() {
             bp_medium.add_setter(title, "visible", Some(&hide_flag));
         }
-        window.add_breakpoint(bp_medium);
+        window.add_breakpoint(bp_medium.clone());
 
         let bp_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
@@ -1088,6 +1077,21 @@ impl MainWindow {
             }
         }
         window.add_breakpoint(bp_phone.clone());
+
+        // Fullscreen hides the header bar, the tab bar and the sidebar — the
+        // banners stay — and brings the bars back on a top-edge hover, F10 or a tab
+        // switch (issue #354). The sidebar then opens over the session, which the
+        // tiers above do too, so the chrome has to know them.
+        fullscreen_header::install(
+            &window,
+            &toolbar_view,
+            &overlay_split_view,
+            [bp_medium, bp_narrow.clone(), bp_phone.clone()],
+            fullscreen_chrome,
+            &menu_button,
+            &terminal_notebook,
+        );
+
         // `.narrow` marks both of the two narrowest tiers. Set from the current
         // breakpoint rather than from each tier's apply/unapply: moving from
         // one tier to the other would otherwise drop the class for a moment,
