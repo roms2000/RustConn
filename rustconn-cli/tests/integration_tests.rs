@@ -4050,3 +4050,78 @@ fn app_lock_refuses_a_command_without_a_terminal_before_it_reads_anything() {
         assert!(out.status.success(), "{free:?}: {}", stderr_str(&out));
     }
 }
+
+/// `import --update` updates the saved connection that is the same one, prints each
+/// change, and leaves one alone that has only the name in common, as a server whose
+/// address changed does. Without the flag the same file changes nothing.
+#[test]
+fn import_update_changes_only_the_same_connection_and_says_what() {
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_dir = temp_dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let file = temp_dir.path().join("config-ssh");
+    let import = |flags: &[&str]| {
+        let path = file.to_str().expect("utf8");
+        let args = [&["import", "-f", "ssh-config", path][..], flags].concat();
+        let output = run_cli(&args, Some(config_dir.as_path()));
+        assert!(output.status.success(), "stderr: {}", stderr_str(&output));
+        stdout_str(&output)
+    };
+    let manager = rustconn_core::config::ConfigManager::with_config_dir(config_dir.clone());
+    let load = |name: &str| {
+        let mut all = manager.load_connections().expect("load");
+        all.retain(|c| c.name == name);
+        all
+    };
+
+    let moved = "Host moved\n  HostName 10.0.0.8\n  User root\n";
+    std::fs::write(
+        &file,
+        format!("Host web\n  HostName 10.0.0.1\n  User root\n\n{moved}"),
+    )
+    .expect("write");
+    import(&[]);
+    let mut saved = manager.load_connections().expect("load");
+    for conn in &mut saved {
+        conn.description = Some("mine".into());
+    }
+    manager.save_connections(&saved).expect("save");
+    let web = load("web").remove(0);
+
+    std::fs::write(
+        &file,
+        format!(
+            "Host web\n  HostName 10.0.0.1\n  User root\n  ForwardAgent yes\n  ProxyJump db\n\n\
+             Host db\n  HostName 10.0.0.3\n\n{}",
+            moved.replace("10.0.0.8", "10.0.0.9")
+        ),
+    )
+    .expect("write");
+
+    let plain = import(&["--dry-run"]);
+    assert!(!plain.contains("update"), "{plain}");
+    let dry = import(&["--update", "--dry-run"]);
+    assert!(dry.contains("- web (ssh://10.0.0.1:22): update"), "{dry}");
+    assert!(dry.contains("agent_forwarding: false → true"), "{dry}");
+    assert!(
+        dry.contains("- moved (ssh://10.0.0.8:22): not updated from 'moved' (ssh://10.0.0.9:22)"),
+        "{dry}"
+    );
+    assert_eq!(manager.load_connections().expect("load"), saved);
+
+    let done = import(&["--update"]);
+    assert!(done.contains("agent_forwarding: false → true"), "{done}");
+    assert!(done.contains("Saved connections updated: 1"), "{done}");
+    let updated = load("web");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].id, web.id);
+    assert_eq!(updated[0].description.as_deref(), Some("mine"));
+    assert_eq!(updated[0].jump_host_id(), Some(load("db")[0].id));
+    assert_ne!(updated[0].protocol_config, web.protocol_config);
+    let own = saved.iter().find(|c| c.name == "moved").expect("moved");
+    assert!(load("moved").contains(own), "the saved one is untouched");
+
+    let again = import(&["--update"]);
+    assert!(again.contains("already up to date"), "{again}");
+    assert!(again.contains("Saved connections updated: 0"), "{again}");
+}
