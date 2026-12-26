@@ -547,7 +547,11 @@ impl AppState {
             match action.entity_type {
                 SyncEntityType::Group => {
                     if let Some(g) = remote.groups.iter().find(|g| g.id == action.id) {
-                        match self.connection_manager.create_group_from(g.clone()) {
+                        // Deleted here and restored elsewhere: the trash still has
+                        // this device's own fields, and the group leaves it now.
+                        let trashed = self.connection_manager.get_trash_group(action.id);
+                        let merged = merge_remote_group(g, trashed);
+                        match self.connection_manager.create_group_from(merged) {
                             Ok(_) => report.created += 1,
                             Err(e) => {
                                 tracing::warn!(id = %action.id, error = %e, "Simple Sync: create group failed");
@@ -557,7 +561,10 @@ impl AppState {
                 }
                 SyncEntityType::Connection => {
                     if let Some(c) = remote.connections.iter().find(|c| c.id == action.id) {
-                        match self.connection_manager.create_connection_from(c.clone()) {
+                        // As for a group above.
+                        let trashed = self.connection_manager.get_trash_connection(action.id);
+                        let merged = merge_remote_connection(c, trashed);
+                        match self.connection_manager.create_connection_from(merged) {
                             Ok(_) => report.created += 1,
                             Err(e) => {
                                 tracing::warn!(id = %action.id, error = %e, "Simple Sync: create connection failed");
@@ -594,26 +601,8 @@ impl AppState {
             match action.entity_type {
                 SyncEntityType::Group => {
                     if let Some(g) = remote.groups.iter().find(|g| g.id == action.id) {
-                        // The remote copy has local-only and Group-Sync fields
-                        // stripped. Preserve this device's own values for them
-                        // so a remote content edit never clobbers our SSH paths,
-                        // UI state, or Master/Import configuration.
-                        let mut merged = g.clone();
-                        if let Some(local) = self.connection_manager.get_group(action.id) {
-                            merged.expanded = local.expanded;
-                            merged.sort_order = local.sort_order;
-                            merged.ssh_key_path = local.ssh_key_path.clone();
-                            merged.ssh_jump_host_id = local.ssh_jump_host_id;
-                            merged.ssh_fallback_jump_host_ids =
-                                local.ssh_fallback_jump_host_ids.clone();
-                            merged.ssh_agent_socket = local.ssh_agent_socket.clone();
-                            merged.kdbx_path_override = local.kdbx_path_override.clone();
-                            merged.secret_backend = local.secret_backend;
-                            merged.secret_backend_off = local.secret_backend_off;
-                            merged.sync_mode = local.sync_mode;
-                            merged.sync_file = local.sync_file.clone();
-                            merged.last_synced_at = local.last_synced_at;
-                        }
+                        let local = self.connection_manager.get_group(action.id);
+                        let merged = merge_remote_group(g, local);
                         match self.connection_manager.update_group(action.id, merged) {
                             Ok(()) => report.updated += 1,
                             Err(e) => {
@@ -1041,9 +1030,40 @@ impl AppState {
     }
 }
 
+/// `remote` with this device's own copy of the local-only and Group Sync fields
+/// that a Simple Sync export strips, so that a content edit made elsewhere never
+/// clobbers our SSH paths, UI state, or Master/Import configuration. Without
+/// `local` the remote copy is used as is.
+fn merge_remote_group(
+    remote: &ConnectionGroup,
+    local: Option<&ConnectionGroup>,
+) -> ConnectionGroup {
+    let mut merged = remote.clone();
+    if let Some(local) = local {
+        merged.expanded = local.expanded;
+        merged.sort_order = local.sort_order;
+        merged.ssh_key_path.clone_from(&local.ssh_key_path);
+        merged.ssh_jump_host_id = local.ssh_jump_host_id;
+        merged
+            .ssh_fallback_jump_host_ids
+            .clone_from(&local.ssh_fallback_jump_host_ids);
+        merged.ssh_agent_socket.clone_from(&local.ssh_agent_socket);
+        merged
+            .kdbx_path_override
+            .clone_from(&local.kdbx_path_override);
+        merged.secret_backend = local.secret_backend;
+        merged.secret_backend_off = local.secret_backend_off;
+        merged.sync_mode = local.sync_mode;
+        merged.sync_file.clone_from(&local.sync_file);
+        merged.last_synced_at = local.last_synced_at;
+    }
+    merged
+}
+
 /// `remote` with this device's own copy of the fields a Simple Sync export
 /// strips (issue #411): the KeePass database path, the backend profile and
-/// vault entry choices, the port check and the web zoom. Without `local` the remote copy is used as is.
+/// vault entry choices, the port check, the web zoom, the last use, the pin and the
+/// window. Without `local` the remote copy is used as is.
 fn merge_remote_connection(remote: &Connection, local: Option<&Connection>) -> Connection {
     let mut merged = remote.clone();
     if let Some(local) = local {
@@ -1055,6 +1075,12 @@ fn merge_remote_connection(remote: &Connection, local: Option<&Connection>) -> C
         merged.vault_entry.clone_from(&local.vault_entry);
         merged.vault_entry_off = local.vault_entry_off;
         merged.skip_port_check = local.skip_port_check;
+        merged.last_connected = local.last_connected;
+        merged.is_pinned = local.is_pinned;
+        merged.pin_order = local.pin_order;
+        merged.window_mode = local.window_mode;
+        merged.window_geometry = local.window_geometry;
+        merged.remember_window_position = local.remember_window_position;
         if let (ProtocolConfig::Web(web), ProtocolConfig::Web(local_web)) =
             (&mut merged.protocol_config, &local.protocol_config)
         {
@@ -1066,8 +1092,8 @@ fn merge_remote_connection(remote: &Connection, local: Option<&Connection>) -> C
 
 #[cfg(test)]
 mod tests {
-    use super::merge_remote_connection;
-    use rustconn_core::models::Connection;
+    use super::{merge_remote_connection, merge_remote_group};
+    use rustconn_core::models::{Connection, ConnectionGroup};
 
     /// A rename arriving by Simple Sync migrates the password in the backend
     /// the connection uses here. The export clears that choice, so the
@@ -1106,5 +1132,35 @@ mod tests {
             "the remote copy alone loses the profile"
         );
         assert_eq!(merge_remote_connection(&remote, None), remote);
+    }
+
+    /// A deleted entry that another device restored comes back with what only
+    /// this device knows, taken from its copy in the trash.
+    #[test]
+    fn an_entry_restored_elsewhere_keeps_this_devices_fields() {
+        let remote = ConnectionGroup::new("current".into());
+        let mut trashed = remote.clone();
+        trashed.name = "old".into();
+        trashed.ssh_key_path = Some("/home/u/.ssh/work".into());
+        trashed.sync_mode = rustconn_core::sync::SyncMode::Master;
+        trashed.sync_file = Some("current.rcn".into());
+        let merged = merge_remote_group(&remote, Some(&trashed));
+        assert_eq!(merged.name, "current");
+        assert_eq!(merged.updated_at, remote.updated_at);
+        assert_eq!(merged.ssh_key_path, trashed.ssh_key_path);
+        assert_eq!(merged.sync_mode, trashed.sync_mode);
+        assert_eq!(merged.sync_file, trashed.sync_file);
+        assert_eq!(merge_remote_group(&remote, None).ssh_key_path, None);
+
+        let remote = Connection::new_ssh("current".into(), "10.0.0.1".into(), 22);
+        let mut trashed = remote.clone();
+        trashed.name = "old".into();
+        trashed.last_connected = Some(remote.created_at);
+        trashed.is_pinned = true;
+        let merged = merge_remote_connection(&remote, Some(&trashed));
+        assert_eq!(merged.name, "current");
+        assert_eq!(merged.updated_at, remote.updated_at);
+        assert_eq!(merged.last_connected, trashed.last_connected);
+        assert!(merged.is_pinned);
     }
 }
